@@ -2294,6 +2294,11 @@ exports.confirmImportPdf = catchAsync(async (req, res) => {
       }
     }
 
+    // ── KEY FIX ──────────────────────────────────────────────────────────────
+    // If action is "assign" but no teacher ID was selected (new teacher not yet
+    // registered), fall through and save as a TimetableTemplate (vacant slot)
+    // so the new teacher can claim it when they register.
+    // ─────────────────────────────────────────────────────────────────────────
     if (item.action === "assign" && item.targetTeacherId) {
       const targetTeacher = await User.findById(item.targetTeacherId);
       if (targetTeacher) {
