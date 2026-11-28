@@ -8,6 +8,7 @@ const path = require("path");
 const { error } = require("./utils/apiResponse");
 
 const app = express();
+app.set("trust proxy", 1);
 
 // 1) Security HTTP headers
 app.use(
@@ -123,14 +124,27 @@ app.use((err, req, res, next) => {
     return error(res, message, 401);
   }
 
+  if (err.name === "MulterError") {
+    const multerMsg =
+      err.code === "LIMIT_FILE_SIZE"
+        ? "حجم الملف يتجاوز الحد الأقصى المسموح به (25 ميجابايت)."
+        : "خطأ في رفع الملف، يرجى التأكد من صيغة وحجم الملف.";
+    return error(res, multerMsg, err.code === "LIMIT_FILE_SIZE" ? 413 : 400);
+  }
+
   if (err.name === "TokenExpiredError") {
     message = "انتهت صلاحية جلسة تسجيل الدخول، يرجى تسجيل الدخول مجدداً.";
     return error(res, message, 401);
   }
 
+  const safeMessage =
+    statusCode >= 500 && process.env.NODE_ENV === "production"
+      ? "حدث خطأ داخلي في الخادم"
+      : message;
+
   return error(
     res,
-    message,
+    safeMessage,
     statusCode,
     process.env.NODE_ENV === "development" ? err.stack : undefined,
   );

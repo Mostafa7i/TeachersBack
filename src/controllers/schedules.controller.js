@@ -1243,21 +1243,24 @@ exports.swapPeriod = catchAsync(async (req, res) => {
     return success(
       res,
       { mode: "move", source: populated, target: null },
-      `تم نقل الحصة بنجاح إلى يوم ${toDay} (الحصة ${toPeriod}) مع الحفاظ التام على التحضير والواجبات ✅``تم نقل الحصة بنجاح إلى يوم ${toDay} (الحصة ${toPeriod}) مع الحفاظ التام على التحضير والواجبات ✅`,
+      `تم نقل الحصة بنجاح إلى يوم ${toDay} (الحصة ${toPeriod}) مع الحفاظ التام على التحضير والواجبات ✅`,
     );
   } else {
-    // SWAP: Target exists -> swap day, period, and date
+    // SWAP: Target exists -> move source to temporary slot first to avoid E11000 unique index collision
     sourceSchedule.day = toDay;
-    sourceSchedule.period = Number(toPeriod);
+    sourceSchedule.period = 99;
     sourceSchedule.dayDate = targetDate;
     sourceSchedule.updatedBy = req.user._id;
+    await sourceSchedule.save({ validateBeforeSave: false });
 
     targetSchedule.day = fromDay;
     targetSchedule.period = Number(fromPeriod);
     targetSchedule.dayDate = sourceDate;
     targetSchedule.updatedBy = req.user._id;
+    await targetSchedule.save();
 
-    await Promise.all([sourceSchedule.save(), targetSchedule.save()]);
+    sourceSchedule.period = Number(toPeriod);
+    await sourceSchedule.save();
 
     await createAuditLog({
       req,
@@ -1280,7 +1283,7 @@ exports.swapPeriod = catchAsync(async (req, res) => {
     return success(
       res,
       { mode: "swap", source: popSource, target: popTarget },
-      `تم تبديل الحصتين بنجاح مع الحفاظ التام على تحضير وواجبات كل منهما ✅``تم تبديل الحصتين بنجاح مع الحفاظ التام على تحضير وواجبات كل منهما ✅`,
+      `تم تبديل الحصتين بنجاح مع الحفاظ التام على تحضير وواجبات كل منهما ✅`,
     );
   }
 });
@@ -1312,10 +1315,11 @@ exports.getAvailableTimetables = catchAsync(async (req, res) => {
   // Find all schedules in this week that have a teacher assigned
   const schedules = await Schedule.find({ week: targetWeekId })
     .populate("subject", "name nameEn code color")
-    .populate(
-      "teacher",
-      "name email googleId isProfileComplete isClaimed isActive role",
-    )
+    .populate({
+      path: "teacher",
+      select: "name email googleId isProfileComplete isClaimed isActive role",
+      populate: { path: "role", select: "name isSystem" },
+    })
     .sort({ day: 1, period: 1 });
 
   // Group schedules by teacher
@@ -1329,7 +1333,9 @@ exports.getAvailableTimetables = catchAsync(async (req, res) => {
     // Skip if it is the current user themselves
     if (tId === currentUserId) return;
 
-    // Skip if teacher is already claimed or has a real active google account completed
+    // Skip system/admin accounts, inactive accounts, claimed accounts, or completed Google accounts
+    if (t.role?.isSystem || t.role?.name === "super_admin") return;
+    if (t.isActive === false) return;
     if (t.isClaimed === true) return;
     if (t.googleId && t.isProfileComplete === true) return;
 
@@ -1405,13 +1411,20 @@ exports.claimTimetable = catchAsync(async (req, res) => {
     return error(res, "هذا الجدول مسند لحسابك بالفعل", 400);
   }
 
-  const sourceTeacher = await User.findById(sourceTeacherId).populate(
-    "subjects",
-    "name nameEn code color",
-  );
+  const sourceTeacher = await User.findById(sourceTeacherId)
+    .populate("subjects", "name nameEn code color")
+    .populate("role", "name isSystem");
 
   if (!sourceTeacher) {
     return error(res, "الجدول أو المعلم المصدر غير موجود", 404);
+  }
+
+  if (sourceTeacher.role?.isSystem || sourceTeacher.role?.name === "super_admin") {
+    return error(res, "لا يمكن حجز حساب إداري", 403);
+  }
+
+  if (sourceTeacher.isActive === false) {
+    return error(res, "هذا الحساب غير نشط", 409);
   }
 
   if (sourceTeacher.isClaimed === true) {
@@ -1420,6 +1433,16 @@ exports.claimTimetable = catchAsync(async (req, res) => {
 
   if (sourceTeacher.googleId && sourceTeacher.isProfileComplete === true) {
     return error(res, "هذا الجدول مرتبط بحساب معلم نشط ومفعل", 409);
+  }
+
+  // Atomically mark sourceTeacher as claimed to prevent TOCTOU race conditions
+  const claimLock = await User.findOneAndUpdate(
+    { _id: sourceTeacherId, isClaimed: { $ne: true } },
+    { $set: { isClaimed: true, claimedBy: user._id, isActive: false } },
+    { new: true },
+  );
+  if (!claimLock) {
+    return error(res, "تم حجز وتعيين هذا الجدول مسبقاً لمعلم آخر", 409);
   }
 
   // Reassign all schedules belonging to sourceTeacher across ALL weeks to req.user._id
@@ -1436,7 +1459,7 @@ exports.claimTimetable = catchAsync(async (req, res) => {
   // Find distinct subjects in the transferred schedules and sourceTeacher.subjects
   const schedulesOfUser = await Schedule.find({ teacher: user._id });
   const transferredSubjectIds = new Set(
-    schedulesOfUser.map((s) => s.subject.toString()),
+    schedulesOfUser.filter((s) => s.subject).map((s) => s.subject.toString()),
   );
 
   (sourceTeacher.subjects || []).forEach((sub) => {
@@ -2521,13 +2544,15 @@ exports.bulkUpdateLessons = catchAsync(async (req, res) => {
     });
   }
 
+  let modifiedCount = 0;
   if (ops.length > 0) {
-    await Schedule.bulkWrite(ops);
+    const bulkRes = await Schedule.bulkWrite(ops);
+    modifiedCount = bulkRes.modifiedCount ?? ops.length;
   }
 
   return success(
     res,
-    { updatedCount: ops.length },
+    { updatedCount: modifiedCount },
     "تم حفظ جميع التعديلات في الخطة بنجاح ✅",
   );
 });

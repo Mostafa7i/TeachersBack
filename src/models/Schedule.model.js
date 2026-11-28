@@ -143,5 +143,8 @@ scheduleSchema.index(
   }
 );
 scheduleSchema.index({ week: 1, day: 1, period: 1, subject: 1 });
+scheduleSchema.index({ week: 1, day: 1, period: 1, className: 1 });
+scheduleSchema.index({ subject: 1, className: 1, week: 1 });
+scheduleSchema.index({ week: 1, day: 1, period: 1 });
 
 module.exports = mongoose.model('Schedule', scheduleSchema);

@@ -86,15 +86,18 @@ const suggestLessonPlan = catchAsync(async (req, res) => {
   // ── 2. Fetch schedules at three priority levels ──────────────────────────
 
   // Priority 1: same subject + same className + same period (same slot)
-  const p1Schedules = await Schedule.find({
+  const p1SchedulesRaw = await Schedule.find({
     week: { $in: pastWeekIds },
     subject: subjectId,
     className,
     period: Number(period),
     day,
   })
-    .sort({ 'week.startDate': 1 })
+    .populate('week', 'startDate')
     .lean();
+  const p1Schedules = p1SchedulesRaw.sort(
+    (a, b) => new Date(a.week?.startDate || 0) - new Date(b.week?.startDate || 0),
+  );
 
   // Priority 2: same subject + same className (any period / any day)
   const p2Schedules = await Schedule.find({

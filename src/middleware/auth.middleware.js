@@ -38,7 +38,8 @@ const protect = catchAsync(async (req, res, next) => {
           select: 'name module action',
         },
       })
-      .populate('subjects', 'name code color');
+      .populate('subjects', 'name code color')
+      .lean();
 
     if (!currentUser) {
       return error(res, 'المستخدم صاحب هذه الجلسة لم يعد موجوداً.', 401);
