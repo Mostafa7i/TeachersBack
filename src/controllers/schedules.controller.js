@@ -5,6 +5,7 @@ const Subject = require("../models/Subject.model");
 const User = require("../models/User.model");
 const Role = require("../models/Role.model");
 const TimetableTemplate = require("../models/TimetableTemplate.model");
+const SchoolSettings = require("../models/SchoolSettings.model");
 const { parseTimetablePdf } = require("../utils/pdfTimetableParser");
 const catchAsync = require("../utils/catchAsync");
 const { success, error } = require("../utils/apiResponse");
@@ -916,14 +917,29 @@ exports.getWeeklyPlanCompletion = catchAsync(async (req, res) => {
     return error(res, "لم يتم العثور على أي أسبوع دراسي", 404);
   }
 
-  const users = await User.find({ isActive: true })
-    .populate("role", "name isSystem")
-    .populate("subjects", "name code color")
-    .lean();
+  const [users, settings] = await Promise.all([
+    User.find({ isActive: true })
+      .populate("role", "name isSystem")
+      .populate("subjects", "name code color")
+      .lean(),
+    SchoolSettings.findOne().lean(),
+  ]);
 
   const teachers = users.filter((u) => !u.role?.isSystem);
 
-  const weekSchedules = await Schedule.find({ week: targetWeek._id })
+  const effectiveDays =
+    Array.isArray(targetWeek.activeDays) && targetWeek.activeDays.length > 0
+      ? targetWeek.activeDays
+      : settings?.workDays?.length > 0
+        ? settings.workDays
+        : ["الأحد", "الإثنين", "الثلاثاء", "الأربعاء", "الخميس"];
+  const periodsCount = settings?.periodsCount || 6;
+
+  const weekSchedules = await Schedule.find({
+    week: targetWeek._id,
+    day: { $in: effectiveDays },
+    period: { $gte: 1, $lte: periodsCount },
+  })
     .populate("subject", "name code color")
     .populate("teacher", "name email")
     .lean();

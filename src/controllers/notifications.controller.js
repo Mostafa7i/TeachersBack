@@ -2,6 +2,7 @@ const Notification = require('../models/Notification.model');
 const User = require('../models/User.model');
 const Schedule = require('../models/Schedule.model');
 const Week = require('../models/Week.model');
+const SchoolSettings = require('../models/SchoolSettings.model');
 const catchAsync = require('../utils/catchAsync');
 const { success, error } = require('../utils/apiResponse');
 
@@ -70,24 +71,45 @@ exports.sendReminder = catchAsync(async (req, res) => {
   const { teacherId, teacherIds, weekId, title, message, type = 'WARNING', sendToAllIncomplete } = req.body;
 
   let weekLabel = '';
+  let targetWeekDoc = null;
   if (weekId) {
-    const week = await Week.findById(weekId);
-    if (week) weekLabel = week.label;
+    targetWeekDoc = await Week.findById(weekId).lean();
+    if (targetWeekDoc) weekLabel = targetWeekDoc.label;
   }
 
   let targetTeacherIds = [];
 
   if (sendToAllIncomplete && weekId) {
-    const incompleteSchedules = await Schedule.find({
+    const settings = await SchoolSettings.findOne().lean();
+    const effectiveDays =
+      Array.isArray(targetWeekDoc?.activeDays) && targetWeekDoc.activeDays.length > 0
+        ? targetWeekDoc.activeDays
+        : settings?.workDays?.length > 0
+          ? settings.workDays
+          : ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس'];
+    const periodsCount = settings?.periodsCount || 6;
+
+    const weekSchedules = await Schedule.find({
       week: weekId,
       teacher: { $ne: null },
-      $or: [
-        { lessonTitle: { $in: ['', null] } },
-        { homework: { $in: ['', null] } },
-      ],
-    }).distinct('teacher');
+      day: { $in: effectiveDays },
+      period: { $gte: 1, $lte: periodsCount },
+    })
+      .populate('subject', 'name')
+      .lean();
 
-    targetTeacherIds = incompleteSchedules.map((id) => id.toString());
+    const incompleteSet = new Set();
+    weekSchedules.forEach((s) => {
+      const hasLesson = !!(s.lessonTitle && s.lessonTitle.trim().length > 0);
+      const hasHomework = !!(s.homework && s.homework.trim().length > 0);
+      const subjectName = (s.subject?.name || '').trim();
+      const isNoHomeworkSubject = /بدنية|رياضة|حياتية/.test(subjectName);
+      if (!hasLesson || (!hasHomework && !isNoHomeworkSubject)) {
+        incompleteSet.add(s.teacher.toString());
+      }
+    });
+
+    targetTeacherIds = Array.from(incompleteSet);
   } else if (Array.isArray(teacherIds) && teacherIds.length > 0) {
     targetTeacherIds = teacherIds;
   } else if (teacherId) {
