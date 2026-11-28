@@ -282,23 +282,36 @@ function normalizeSubject(rawSubject, existingSubjects = []) {
 
 /**
  * Initialize pdfjs-dist safely for Node.js / Serverless (Vercel) environments.
- * Pre-binds pdf.worker.mjs to globalThis.pdfjsWorker so pdfjs-dist uses the in-memory
- * fake worker without attempting to load external worker modules from missing disk paths.
+ *
+ * ROOT-CAUSE FIX:
+ * pdfjs-dist v5 defaults workerSrc to the *relative* path "./pdf.worker.mjs".
+ * In serverless environments (Vercel /var/task, AWS Lambda) the CWD is never
+ * the node_modules folder, so this relative resolution always fails with:
+ *   "Setting up fake worker failed: Cannot find module …/pdf.worker.mjs"
+ *
+ * Fix: resolve the worker file's ABSOLUTE path at runtime using require.resolve()
+ * and convert it to a file:// URL — this works in both local dev AND serverless.
+ * No dynamic import of the worker is needed; pdfjs spawns its own thread from the URL.
  */
 let pdfjsLibPromise = null;
 async function initPdfJs() {
   if (!pdfjsLibPromise) {
     pdfjsLibPromise = (async () => {
-      if (!globalThis.pdfjsWorker) {
-        try {
-          const worker = await import("pdfjs-dist/legacy/build/pdf.worker.mjs");
-          globalThis.pdfjsWorker = worker;
-        } catch (err) {
-          console.warn("Notice: pdf.worker.mjs direct import fallback:", err?.message);
-        }
-      }
-
       const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+
+      // Resolve the absolute path to the worker file (works at any CWD).
+      // require.resolve follows node_modules resolution the same way Node does,
+      // so it finds the file whether we are in /app, /var/task, or anywhere else.
+      const workerPath = require.resolve(
+        "pdfjs-dist/legacy/build/pdf.worker.mjs"
+      );
+
+      // Convert Windows back-slashes and build a proper file:// URL.
+      const workerUrl =
+        "file:///" + workerPath.replace(/\\/g, "/");
+
+      pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+
       return pdfjs;
     })();
   }
