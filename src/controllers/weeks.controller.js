@@ -49,7 +49,7 @@ exports.getById = catchAsync(async (req, res) => {
 });
 
 exports.create = catchAsync(async (req, res) => {
-  const { weekNumber, label, startDate, endDate, academicYear, isActive } =
+  const { weekNumber, label, startDate, endDate, academicYear, isActive, activeDays } =
     req.body;
 
   const start = new Date(startDate);
@@ -75,6 +75,7 @@ exports.create = catchAsync(async (req, res) => {
     endDate: end,
     academicYear: academicYear || "2026-2027",
     isActive: isActive !== undefined ? isActive : true,
+    activeDays: Array.isArray(activeDays) && activeDays.length > 0 ? activeDays : [],
     createdBy: req.user._id,
   });
 
@@ -92,7 +93,7 @@ exports.create = catchAsync(async (req, res) => {
 });
 
 exports.update = catchAsync(async (req, res) => {
-  const { weekNumber, label, startDate, endDate, academicYear, isActive } =
+  const { weekNumber, label, startDate, endDate, academicYear, isActive, activeDays } =
     req.body;
 
   const week = await Week.findById(req.params.id);
@@ -118,6 +119,7 @@ exports.update = catchAsync(async (req, res) => {
   if (label) week.label = label.trim();
   if (academicYear) week.academicYear = academicYear;
   if (isActive !== undefined) week.isActive = isActive;
+  if (Array.isArray(activeDays)) week.activeDays = activeDays;
 
   await week.save();
 

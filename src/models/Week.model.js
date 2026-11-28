@@ -1,5 +1,7 @@
 const mongoose = require('mongoose');
 
+const ALL_DAYS = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+
 const weekSchema = new mongoose.Schema(
   {
     weekNumber: {
@@ -30,6 +32,14 @@ const weekSchema = new mongoose.Schema(
       default: true,
       index: true,
     },
+    // Per-week active days override.
+    // Empty array (default) = use SchoolSettings.workDays.
+    // Non-empty = use these specific days for this week only.
+    activeDays: {
+      type: [String],
+      enum: ALL_DAYS,
+      default: [],
+    },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
@@ -43,3 +53,4 @@ const weekSchema = new mongoose.Schema(
 weekSchema.index({ academicYear: 1, weekNumber: 1 }, { unique: true });
 
 module.exports = mongoose.model('Week', weekSchema);
+
