@@ -2354,29 +2354,107 @@ exports.confirmImportPdf = catchAsync(async (req, res) => {
         assignedTeachersCount++;
       }
     } else {
-      // Create TimetableTemplate
-      const templateEntries = [];
+      // ══════════════════════════════════════════════════════════════════════
+      // VACANT TEACHER: create a placeholder User (slot_xxx@school.local) the
+      // same way createVacantSlot does, then write real Schedule records for
+      // that user in the target week.  This means the teacher's periods appear
+      // immediately in the master timetable with their subject names.
+      //
+      // When a real teacher registers they see this slot in "الجداول المتاحة",
+      // claim it, and all Schedule records transfer to their account.
+      // ══════════════════════════════════════════════════════════════════════
+
+      // Find teacher role (cached after first iteration)
+      const teacherRole = await Role.findOne({
+        name: { $regex: /معلم|teacher/i },
+      });
+
+      if (!teacherRole) {
+        // Fallback: save as TimetableTemplate so nothing is lost
+        const templateEntries = [];
+        for (const entry of item.entries || []) {
+          const subjDoc = await resolveSubject(entry.subjectName);
+          templateEntries.push({
+            day: entry.day,
+            period: Number(entry.period),
+            subject: subjDoc ? subjDoc._id : null,
+            className: entry.className || "",
+            room: entry.room || "",
+          });
+        }
+        await TimetableTemplate.create({
+          name: item.extractedName
+            ? `جدول المعلم: ${item.extractedName}`
+            : `جدول شاغر مستورد (${vacantTemplatesCount + 1})`,
+          subjects: resolvedSubjectIds,
+          entries: templateEntries,
+          isClaimed: false,
+          isActive: true,
+          createdBy: req.user._id,
+        });
+        vacantTemplatesCount++;
+        continue;
+      }
+
+      // Create placeholder user
+      const slotEmail =
+        "slot_" +
+        Date.now() +
+        "_" +
+        Math.floor(Math.random() * 9999) +
+        "@school.local";
+      const slotPassword = "Temp@" + Math.floor(100000 + Math.random() * 900000);
+
+      const vacantTeacher = await User.create({
+        name: item.extractedName
+          ? item.extractedName.trim()
+          : `معلم شاغر ${vacantTemplatesCount + 1}`,
+        email: slotEmail,
+        password: slotPassword,
+        role: teacherRole._id,
+        subjects: resolvedSubjectIds,
+        isActive: true,
+        isClaimed: false,          // marks this as an unclaimed slot
+        isProfileComplete: false,  // new teacher must complete profile on claim
+      });
+
+      // Write Schedule records for this week so slots appear in master timetable
+      const scheduleOps = [];
       for (const entry of item.entries || []) {
         const subjDoc = await resolveSubject(entry.subjectName);
-        templateEntries.push({
-          day: entry.day,
-          period: Number(entry.period),
-          subject: subjDoc ? subjDoc._id : null,
-          className: entry.className || "",
-          room: entry.room || "",
+        const dayDate = dayDatesMap[entry.day] || weekStart;
+
+        scheduleOps.push({
+          updateOne: {
+            filter: {
+              week: week._id,
+              day: entry.day,
+              period: Number(entry.period),
+              teacher: vacantTeacher._id,
+            },
+            update: {
+              $set: {
+                week: week._id,
+                day: entry.day,
+                period: Number(entry.period),
+                dayDate,
+                subject: subjDoc ? subjDoc._id : null,
+                teacher: vacantTeacher._id,
+                className: entry.className || "",
+                room: entry.room || "",
+                createdBy: req.user._id,
+                updatedBy: req.user._id,
+              },
+            },
+            upsert: true,
+          },
         });
       }
 
-      await TimetableTemplate.create({
-        name: item.extractedName
-          ? `جدول المعلم: ${item.extractedName}`
-          : `جدول شاغر مستورد (${vacantTemplatesCount + 1})`,
-        subjects: resolvedSubjectIds,
-        entries: templateEntries,
-        isClaimed: false,
-        isActive: true,
-        createdBy: req.user._id,
-      });
+      if (scheduleOps.length > 0) {
+        await Schedule.bulkWrite(scheduleOps);
+        totalSchedulesCreated += scheduleOps.length;
+      }
 
       vacantTemplatesCount++;
     }
