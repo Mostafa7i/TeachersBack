@@ -16,6 +16,10 @@ exports.getAll = catchAsync(async (req, res) => {
 
   const query = {};
 
+  if (req.query.includeSlots !== "true") {
+    query.email = { $not: /^slot_/i };
+  }
+
   if (req.query.search) {
     const searchRegex = new RegExp(req.query.search, "i");
     query.$or = [{ name: searchRegex }, { email: searchRegex }];
@@ -63,7 +67,10 @@ exports.getTeachers = catchAsync(async (req, res) => {
 
   const roleIds = teacherRoles.map((r) => r._id);
 
-  const query = { isActive: true };
+  const query = {
+    isActive: true,
+    ...(req.query.includeSlots === "true" ? {} : { email: { $not: /^slot_/i } }),
+  };
   if (roleIds.length > 0) {
     query.role = { $in: roleIds };
   }

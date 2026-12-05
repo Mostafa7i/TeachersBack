@@ -115,20 +115,33 @@ const SUBJECT_ALIASES = [
 ];
 
 /**
- * Normalize Arabic text: strips diacritics, presentation forms, and standardizes characters
+ * Normalize Arabic text: strips diacritics, tatweel, prefixes, and standardizes characters
  */
 function normalizeArabic(str) {
   if (!str) return "";
-  return str
+  return String(str)
     .normalize("NFKC")
-    .replace(/[\u064B-\u065F\u0670]/g, "") // remove tashkeel
+    .replace(/[\u064B-\u065F\u0670\u0640\u200B-\u200F\uFEFF]/g, "") // remove tashkeel, tatweel & zero-width marks
     .replace(/[إأآا]/g, "ا")
     .replace(/ى/g, "ي")
     .replace(/ة/g, "ه")
+    .replace(/عبد\s+/g, "عبد")
+    .replace(/ابو\s+/g, "ابو")
     .replace(/[^a-z0-9\u0600-\u06FF\s]/gi, " ")
     .replace(/\s+/g, " ")
     .trim()
     .toLowerCase();
+}
+
+/**
+ * Strip template or title prefixes before matching/comparing teacher names
+ */
+function cleanTeacherTitle(name) {
+  return String(name || "")
+    .normalize("NFKC")
+    .replace(/^جدول\s+(?:المعلم|المعلمه|المعلمة|الأستاذ|الاستاذ)?\s*[:\-]?\s*/i, "")
+    .replace(/^(الأستاذ|الاستاذ|المعلم|المعلمة|المعلمه|أستاذ|استاذ|د\.|م\.|أ\.|أ\/|م\/)\s*/i, "")
+    .trim();
 }
 
 /**
@@ -166,12 +179,21 @@ function stringSimilarity(s1, s2) {
 }
 
 /**
- * Match an extracted teacher name to the best user in the database
+ * Match an extracted teacher name to the best real user in the database
  */
 function matchTeacherToUser(extractedName, existingTeachers = []) {
   if (!extractedName || !existingTeachers.length) return null;
 
-  const normExtracted = normalizeArabic(extractedName);
+  // Never match against fake placeholder slot_* accounts
+  const realTeachers = existingTeachers.filter(
+    (t) => t && !/^slot_/i.test(t.email || ""),
+  );
+  if (!realTeachers.length) return null;
+
+  const cleanedExtracted = cleanTeacherTitle(extractedName);
+  const normExtracted = normalizeArabic(cleanedExtracted);
+  if (!normExtracted) return null;
+
   const extractedTokens = normExtracted
     .split(/\s+/)
     .filter((t) => t.length > 1);
@@ -179,63 +201,96 @@ function matchTeacherToUser(extractedName, existingTeachers = []) {
   let bestTeacher = null;
   let highestScore = 0;
 
-  for (const teacher of existingTeachers) {
-    const teacherName = teacher.name || "";
+  for (const teacher of realTeachers) {
+    const teacherName = cleanTeacherTitle(teacher.name || "");
     const teacherEmail = (teacher.email || "").toLowerCase();
+    const emailLocal = teacherEmail.split("@")[0] || "";
     const normTeacher = normalizeArabic(teacherName);
+    const teacherTokens = normTeacher.split(/\s+/).filter((t) => t.length > 1);
 
-    // 1. Direct Arabic match or inclusion
-    if (normExtracted === normTeacher) {
+    // 1. Direct normalized match
+    if (normTeacher && normExtracted === normTeacher) {
       return { teacher, score: 1.0 };
     }
-    if (
-      normTeacher &&
-      (normTeacher.includes(normExtracted) ||
-        normExtracted.includes(normTeacher))
-    ) {
-      const score = 0.95;
-      if (score > highestScore) {
-        highestScore = score;
-        bestTeacher = teacher;
+
+    // 2. Clean substring inclusion (require >= 2 tokens or >= 5 chars on shorter name)
+    if (normTeacher) {
+      const shorterLen = Math.min(normTeacher.length, normExtracted.length);
+      const shorterTokens = Math.min(teacherTokens.length, extractedTokens.length);
+      if (
+        (shorterTokens >= 2 || shorterLen >= 6) &&
+        (normTeacher.includes(normExtracted) || normExtracted.includes(normTeacher))
+      ) {
+        if (0.95 > highestScore) {
+          highestScore = 0.95;
+          bestTeacher = teacher;
+        }
+        continue;
       }
-      continue;
     }
 
-    // 2. Transliteration / Dictionary token match
-    const searchableUserText = (normTeacher + " " + teacherEmail).toLowerCase();
+    // 3. Symmetric token overlap + transliteration dictionary match
+    const searchableUserText = `${normTeacher} ${emailLocal}`;
     let matchedTokens = 0;
 
     for (const token of extractedTokens) {
-      if (searchableUserText.includes(token)) {
+      const tokenNoAl = token.replace(/^ال/, "");
+      const hasDirectMatch =
+        teacherTokens.some(
+          (tt) => tt === token || tt.replace(/^ال/, "") === tokenNoAl,
+        ) || emailLocal.includes(token);
+
+      if (hasDirectMatch) {
         matchedTokens++;
         continue;
       }
+
       const aliases =
         COMMON_NAME_PAIRS[token] ||
         COMMON_NAME_PAIRS[token.replace(/ي$/, "ى")] ||
+        COMMON_NAME_PAIRS[tokenNoAl] ||
         [];
       if (aliases.some((a) => searchableUserText.includes(a))) {
         matchedTokens++;
       }
     }
 
-    const tokenScore =
-      extractedTokens.length > 0 ? matchedTokens / extractedTokens.length : 0;
-    if (tokenScore > highestScore && tokenScore >= 0.5) {
-      highestScore = tokenScore;
-      bestTeacher = teacher;
-      continue;
+    const minTokens = Math.min(extractedTokens.length, teacherTokens.length || extractedTokens.length);
+    const symmetricScore = minTokens > 0 ? matchedTokens / minTokens : 0;
+
+    // Bonus if first and last tokens match (e.g., "أحمد علي" vs "أحمد محمد علي")
+    const firstMatch =
+      extractedTokens[0] &&
+      teacherTokens[0] &&
+      extractedTokens[0].replace(/^ال/, "") === teacherTokens[0].replace(/^ال/, "");
+    const lastMatch =
+      extractedTokens.length > 1 &&
+      teacherTokens.length > 1 &&
+      extractedTokens[extractedTokens.length - 1].replace(/^ال/, "") ===
+        teacherTokens[teacherTokens.length - 1].replace(/^ال/, "");
+
+    let tokenScore = symmetricScore;
+    if (firstMatch && lastMatch && matchedTokens >= 2) {
+      tokenScore = Math.max(tokenScore, 0.88);
+    } else if (extractedTokens.length === 1 && teacherTokens.length >= 2) {
+      // Single-word match is risky unless it's exact unique match with length >= 5
+      tokenScore = matchedTokens >= 1 && normExtracted.length >= 5 ? 0.65 : 0;
     }
 
-    // 3. Levenshtein fallback
-    const levSim = stringSimilarity(extractedName, teacherName);
-    if (levSim > highestScore && levSim >= 0.6) {
+    if (tokenScore > highestScore && tokenScore >= 0.6) {
+      highestScore = Math.min(tokenScore, 0.94);
+      bestTeacher = teacher;
+    }
+
+    // 4. Levenshtein fallback
+    const levSim = stringSimilarity(cleanedExtracted, teacherName);
+    if (levSim > highestScore && levSim >= 0.72) {
       highestScore = levSim;
       bestTeacher = teacher;
     }
   }
 
-  if (bestTeacher && highestScore >= 0.5) {
+  if (bestTeacher && highestScore >= 0.6) {
     return { teacher: bestTeacher, score: highestScore };
   }
   return null;
@@ -390,9 +445,7 @@ async function parseTimetablePdf(
     }
 
     // Clean teacher name
-    teacherName = teacherName
-      .replace(/^(الأستاذ|الاستاذ|المعلم|المعلمة|أستاذ|أ\.)\s*/, "")
-      .trim();
+    teacherName = cleanTeacherTitle(teacherName);
 
     // 2. Detect Days and their Y positions
     const detectedDays = [];
@@ -539,13 +592,13 @@ async function parseTimetablePdf(
       }
     }
 
-    // 5. Match teacher against existing users in DB
+    // 5. Match teacher against existing real users in DB
     const matchResult = matchTeacherToUser(teacherName, existingTeachers);
     const matchedTeacher = matchResult ? matchResult.teacher : null;
     const matchConfidence = matchResult
       ? Math.round(matchResult.score * 100)
       : 0;
-    const isHighConfidence = matchResult && matchResult.score >= 0.7;
+    const isHighConfidence = Boolean(matchResult && matchResult.score >= 0.7);
 
     // Distinct subjects and classes
     const distinctSubjects = [
@@ -555,7 +608,42 @@ async function parseTimetablePdf(
       ...new Set(entries.map((e) => e.className).filter(Boolean)),
     ];
 
+    const dedupeKey = matchedTeacher
+      ? `teacher:${matchedTeacher._id.toString()}`
+      : `name:${normalizeArabic(cleanTeacherTitle(teacherName))}`;
+
+    const existingDetected = detectedTimetables.find(
+      (d) => d._dedupeKey === dedupeKey,
+    );
+
+    if (existingDetected) {
+      // Merge unique entries instead of producing duplicate teacher/vacant cards
+      const existingSlotKeys = new Set(
+        existingDetected.entries.map((e) => `${e.day}_${e.period}`),
+      );
+      for (const entry of entries) {
+        const slotKey = `${entry.day}_${entry.period}`;
+        if (!existingSlotKeys.has(slotKey)) {
+          existingSlotKeys.add(slotKey);
+          existingDetected.entries.push(entry);
+        }
+      }
+      existingDetected.entriesCount = existingDetected.entries.length;
+      existingDetected.subjects = [
+        ...new Set([...existingDetected.subjects, ...distinctSubjects]),
+      ];
+      existingDetected.classes = [
+        ...new Set([...existingDetected.classes, ...distinctClasses]),
+      ];
+      existingDetected.mergedPages = existingDetected.mergedPages || [
+        existingDetected.pageNumber,
+      ];
+      existingDetected.mergedPages.push(pNum);
+      continue;
+    }
+
     detectedTimetables.push({
+      _dedupeKey: dedupeKey,
       pageNumber: pNum,
       extractedName: teacherName,
       matchedTeacherId: matchedTeacher ? matchedTeacher._id : null,
@@ -569,12 +657,13 @@ async function parseTimetablePdf(
     });
   }
 
-  return detectedTimetables;
+  return detectedTimetables.map(({ _dedupeKey, ...rest }) => rest);
 }
 
 module.exports = {
   parseTimetablePdf,
   normalizeArabic,
+  cleanTeacherTitle,
   stringSimilarity,
   normalizeSubject,
   matchTeacherToUser,

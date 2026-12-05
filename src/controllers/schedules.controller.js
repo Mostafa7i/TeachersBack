@@ -6,7 +6,14 @@ const User = require("../models/User.model");
 const Role = require("../models/Role.model");
 const TimetableTemplate = require("../models/TimetableTemplate.model");
 const SchoolSettings = require("../models/SchoolSettings.model");
-const { parseTimetablePdf } = require("../utils/pdfTimetableParser");
+const {
+  parseTimetablePdf,
+  normalizeArabic,
+  cleanTeacherTitle,
+  matchTeacherToUser,
+} = require("../utils/pdfTimetableParser");
+
+const normalizeTemplateKey = (name) => normalizeArabic(cleanTeacherTitle(name));
 const catchAsync = require("../utils/catchAsync");
 const { success, error } = require("../utils/apiResponse");
 const { createAuditLog } = require("../middleware/auditLog.middleware");
@@ -918,7 +925,7 @@ exports.getWeeklyPlanCompletion = catchAsync(async (req, res) => {
   }
 
   const [users, settings] = await Promise.all([
-    User.find({ isActive: true })
+    User.find({ isActive: true, email: { $not: /^slot_/i } })
       .populate("role", "name isSystem")
       .populate("subjects", "name code color")
       .lean(),
@@ -1746,6 +1753,19 @@ exports.createTemplate = catchAsync(async (req, res) => {
     return error(res, "اسم الجدول / الشاغر مطلوب", 400);
   }
 
+  const targetKey = normalizeTemplateKey(name);
+  const existingTemplates = await TimetableTemplate.find({ isActive: true }).select("name");
+  const duplicate = existingTemplates.find(
+    (t) => normalizeTemplateKey(t.name) === targetKey,
+  );
+  if (duplicate) {
+    return error(
+      res,
+      `يوجد جدول شاغر بنفس الاسم بالفعل ("${duplicate.name}") — لا يمكن تكرار الشواغر`,
+      409,
+    );
+  }
+
   const template = await TimetableTemplate.create({
     name: name.trim(),
     subjects: subjects || [],
@@ -1778,29 +1798,31 @@ exports.createTemplate = catchAsync(async (req, res) => {
 
 /**
  * GET /api/schedules/templates
- * Get all active unclaimed timetable templates (with auto-heal for deleted users)
+ * Get all active timetable templates (auto-heals deleted users & attaches smart platform match info)
  */
 exports.getTemplates = catchAsync(async (req, res) => {
   const { includeAll, includeClaimed } = req.query;
 
-  // Auto-heal: Check any template marked as claimed where the user was deleted
-  const claimedTemplates = await TimetableTemplate.find({ isClaimed: true });
+  // Auto-heal claimed templates whose claimedBy user no longer exists (batch check)
+  const claimedTemplates = await TimetableTemplate.find({
+    isActive: true,
+    isClaimed: true,
+  });
   if (claimedTemplates.length > 0) {
-    const User = require("../models/User.model");
+    const claimedUserIds = claimedTemplates
+      .map((t) => t.claimedBy)
+      .filter(Boolean);
+    const existingUsers = await User.find({ _id: { $in: claimedUserIds } })
+      .select("_id")
+      .lean();
+    const validIds = new Set(existingUsers.map((u) => u._id.toString()));
+
     for (const t of claimedTemplates) {
-      if (!t.claimedBy) {
+      if (!t.claimedBy || !validIds.has(t.claimedBy.toString())) {
         t.isClaimed = false;
         t.claimedBy = null;
         t.claimedAt = null;
         await t.save();
-      } else {
-        const userExists = await User.findById(t.claimedBy);
-        if (!userExists) {
-          t.isClaimed = false;
-          t.claimedBy = null;
-          t.claimedAt = null;
-          await t.save();
-        }
       }
     }
   }
@@ -1814,9 +1836,193 @@ exports.getTemplates = catchAsync(async (req, res) => {
     .populate("subjects", "name code color")
     .populate("claimedBy", "name email")
     .populate("createdBy", "name")
-    .sort({ createdAt: -1 });
+    .sort({ createdAt: -1 })
+    .lean();
 
-  return success(res, templates, "تم جلب الجداول الشاغرة بنجاح");
+  let meta = null;
+  if (includeAll === "true" || includeClaimed === "true") {
+    const [realUsers, legacySlotUsersCount] = await Promise.all([
+      User.find({ isActive: true, email: { $not: /^slot_/i } })
+        .select("name email role")
+        .populate("role", "name isSystem")
+        .lean(),
+      User.countDocuments({ email: /^slot_/i }),
+    ]);
+
+    const realTeachers = realUsers.filter(
+      (u) => !u.role?.isSystem && u.role?.name !== "super_admin",
+    );
+
+    const seenKeys = new Map();
+    let duplicateCount = 0;
+
+    for (const tpl of templates) {
+      const key = normalizeTemplateKey(tpl.name);
+      if (seenKeys.has(key)) {
+        duplicateCount += 1;
+        tpl.isDuplicate = true;
+      } else {
+        seenKeys.set(key, tpl._id.toString());
+        tpl.isDuplicate = false;
+      }
+
+      // Check if an unclaimed vacant template actually matches a registered teacher on the platform
+      if (!tpl.isClaimed) {
+        const match = matchTeacherToUser(
+          cleanTeacherTitle(tpl.name),
+          realTeachers,
+        );
+        if (match && match.score >= 0.7) {
+          tpl.suggestedTeacher = {
+            _id: match.teacher._id,
+            name: match.teacher.name,
+            confidence: Math.round(match.score * 100),
+          };
+        }
+      }
+    }
+
+    meta = { duplicateCount, legacySlotUsersCount };
+  }
+
+  return success(res, templates, "تم جلب الجداول الشاغرة بنجاح", 200, meta);
+});
+
+/**
+ * POST /api/schedules/templates/cleanup
+ * Removes duplicate templates, migrates useful legacy slot_* placeholders, and deletes fake slot_* accounts
+ */
+exports.cleanupDuplicateTemplates = catchAsync(async (req, res) => {
+  const [allTemplates, realUsers, slotUsers] = await Promise.all([
+    TimetableTemplate.find({ isActive: true }).sort({ createdAt: -1 }),
+    User.find({ isActive: true, email: { $not: /^slot_/i } })
+      .select("name email role")
+      .populate("role", "name isSystem")
+      .lean(),
+    User.find({ email: /^slot_/i }).lean(),
+  ]);
+
+  const realTeachers = realUsers.filter(
+    (u) => !u.role?.isSystem && u.role?.name !== "super_admin",
+  );
+
+  // 1. Deduplicate TimetableTemplates by normalized name
+  const grouped = new Map();
+  for (const tpl of allTemplates) {
+    const key = normalizeTemplateKey(tpl.name) || tpl._id.toString();
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key).push(tpl);
+  }
+
+  const idsToDelete = [];
+  const keptTemplateKeys = new Set();
+
+  for (const [key, list] of grouped.entries()) {
+    keptTemplateKeys.add(key);
+    if (list.length <= 1) continue;
+
+    // Keep: claimed > most entries > newest
+    list.sort((a, b) => {
+      if (Boolean(a.isClaimed) !== Boolean(b.isClaimed)) {
+        return a.isClaimed ? -1 : 1;
+      }
+      const diffEntries = (b.entries?.length || 0) - (a.entries?.length || 0);
+      if (diffEntries !== 0) return diffEntries;
+      return new Date(b.createdAt) - new Date(a.createdAt);
+    });
+
+    for (let i = 1; i < list.length; i++) {
+      idsToDelete.push(list[i]._id);
+    }
+  }
+
+  if (idsToDelete.length > 0) {
+    await TimetableTemplate.deleteMany({ _id: { $in: idsToDelete } });
+  }
+
+  // 2. Clean up legacy fake slot_*@school.local placeholder accounts
+  let removedFakeTeachers = 0;
+  let migratedFromSlots = 0;
+
+  if (slotUsers.length > 0) {
+    const slotIds = slotUsers.map((u) => u._id);
+    const slotSchedules = await Schedule.find({ teacher: { $in: slotIds } }).lean();
+    const schedulesBySlot = new Map();
+    for (const s of slotSchedules) {
+      const tid = s.teacher.toString();
+      if (!schedulesBySlot.has(tid)) schedulesBySlot.set(tid, []);
+      schedulesBySlot.get(tid).push(s);
+    }
+
+    for (const slotUser of slotUsers) {
+      const key = normalizeTemplateKey(slotUser.name);
+      const userScheds = schedulesBySlot.get(slotUser._id.toString()) || [];
+      const matchesRealTeacher = Boolean(
+        matchTeacherToUser(cleanTeacherTitle(slotUser.name), realTeachers),
+      );
+
+      // Migrate into a clean TimetableTemplate ONLY if unclaimed, has entries, not already in templates, and no matching real teacher exists
+      if (
+        !slotUser.isClaimed &&
+        userScheds.length > 0 &&
+        !matchesRealTeacher &&
+        key &&
+        !keptTemplateKeys.has(key)
+      ) {
+        const uniqueEntriesMap = new Map();
+        const subjectIds = new Set();
+        for (const s of userScheds) {
+          const entryKey = `${s.day}_${s.period}`;
+          if (!uniqueEntriesMap.has(entryKey)) {
+            uniqueEntriesMap.set(entryKey, {
+              day: s.day,
+              period: s.period,
+              subject: s.subject || null,
+              className: s.className || "",
+              room: s.room || "",
+            });
+          }
+          if (s.subject) subjectIds.add(s.subject.toString());
+        }
+
+        await TimetableTemplate.create({
+          name: cleanTeacherTitle(slotUser.name) || slotUser.name,
+          subjects: Array.from(subjectIds),
+          entries: Array.from(uniqueEntriesMap.values()),
+          isClaimed: false,
+          isActive: true,
+          createdBy: req.user._id,
+        });
+        keptTemplateKeys.add(key);
+        migratedFromSlots += 1;
+      }
+    }
+
+    await Schedule.deleteMany({ teacher: { $in: slotIds } });
+    const delRes = await User.deleteMany({ _id: { $in: slotIds } });
+    removedFakeTeachers = delRes.deletedCount || 0;
+  }
+
+  const remainingCount = await TimetableTemplate.countDocuments({ isActive: true });
+
+  await createAuditLog({
+    req,
+    action: "DELETE",
+    module: "schedules",
+    description: `تنظيف الشواغر والتكرارات: حذف ${idsToDelete.length} قالب مكرر و ${removedFakeTeachers} حساب شاغر وهمي (تم تحويل ${migratedFromSlots} لقوالب نظيفة).`,
+    targetModel: "TimetableTemplate",
+  });
+
+  return success(
+    res,
+    {
+      removedDuplicateTemplates: idsToDelete.length,
+      removedFakeTeachers,
+      migratedFromSlots,
+      totalRemainingTemplates: remainingCount,
+    },
+    `تم التنظيف بنجاح ✨ (حذف ${idsToDelete.length} شاغر مكرر و ${removedFakeTeachers} حساب مكرر/وهمي)`,
+  );
 });
 
 /**
@@ -2197,16 +2403,26 @@ exports.importPdfTimetables = catchAsync(async (req, res) => {
     name: { $regex: /معلم|teacher/i },
   });
 
-  const [existingTeachers, existingSubjects] = await Promise.all([
+  const [rawTeachers, existingSubjects, existingTemplates] = await Promise.all([
     User.find(
       teacherRole
-        ? { role: teacherRole._id, isActive: true }
-        : { isActive: true },
+        ? { role: teacherRole._id, isActive: true, email: { $not: /^slot_/i } }
+        : { isActive: true, email: { $not: /^slot_/i } },
     )
-      .select("name email subjects")
-      .populate("subjects", "name code color"),
-    Subject.find({ isActive: true }).select("name code color"),
+      .select("name email subjects role")
+      .populate("role", "name isSystem")
+      .populate("subjects", "name code color")
+      .lean(),
+    Subject.find({ isActive: true }).select("name code color").lean(),
+    TimetableTemplate.find({ isActive: true })
+      .select("name isClaimed claimedBy")
+      .populate("claimedBy", "name email")
+      .lean(),
   ]);
+
+  const existingTeachers = rawTeachers.filter(
+    (t) => !t.role?.isSystem && t.role?.name !== "super_admin",
+  );
 
   const detectedTimetables = await parseTimetablePdf(
     req.file.buffer,
@@ -2222,11 +2438,71 @@ exports.importPdfTimetables = catchAsync(async (req, res) => {
     );
   }
 
+  // Cross-check unmatched timetables against existing TimetableTemplates to prevent duplicates
+  const templateByKey = new Map();
+  for (const tpl of existingTemplates) {
+    const key = normalizeTemplateKey(tpl.name);
+    if (key && !templateByKey.has(key)) {
+      templateByKey.set(key, tpl);
+    }
+  }
+
+  const enrichedTimetables = detectedTimetables.map((item) => {
+    if (item.matchedTeacherId && item.action === "assign") {
+      return {
+        ...item,
+        matchStatus: "matched_teacher",
+      };
+    }
+
+    const key = normalizeTemplateKey(item.extractedName);
+    const existingTpl = key ? templateByKey.get(key) : null;
+
+    if (existingTpl?.isClaimed && existingTpl.claimedBy?._id) {
+      return {
+        ...item,
+        action: "assign",
+        matchedTeacherId: existingTpl.claimedBy._id,
+        matchedTeacherName: existingTpl.claimedBy.name,
+        matchConfidence: Math.max(item.matchConfidence || 0, 85),
+        matchStatus: "matched_teacher",
+        existingTemplateId: existingTpl._id,
+      };
+    }
+
+    if (existingTpl) {
+      return {
+        ...item,
+        existingTemplateId: existingTpl._id,
+        existingTemplateName: existingTpl.name,
+        matchStatus: "existing_vacant",
+      };
+    }
+
+    return {
+      ...item,
+      matchStatus: item.matchedTeacherId ? "low_confidence" : "new_vacant",
+    };
+  });
+
+  const matchedTeachersCount = enrichedTimetables.filter(
+    (t) => t.action === "assign",
+  ).length;
+  const newVacantCount = enrichedTimetables.filter(
+    (t) => t.action === "vacant" && !t.existingTemplateId,
+  ).length;
+  const updateVacantCount = enrichedTimetables.filter(
+    (t) => t.action === "vacant" && Boolean(t.existingTemplateId),
+  ).length;
+
   return success(
     res,
     {
-      detectedCount: detectedTimetables.length,
-      timetables: detectedTimetables,
+      detectedCount: enrichedTimetables.length,
+      matchedTeachersCount,
+      newVacantCount,
+      updateVacantCount,
+      timetables: enrichedTimetables,
       availableTeachers: existingTeachers.map((t) => ({
         _id: t._id,
         name: t.name,
@@ -2235,13 +2511,13 @@ exports.importPdfTimetables = catchAsync(async (req, res) => {
       })),
       availableSubjects: existingSubjects,
     },
-    `تم استخراج ${detectedTimetables.length} جدول بنجاح من ملف الـ PDF 📄✨`,
+    `تم مقارنة ${enrichedTimetables.length} جدول مع المنصة: ${matchedTeachersCount} مطابق لمعلم، ${newVacantCount + updateVacantCount} بدون معلم (شاغر)`,
   );
 });
 
 /**
  * POST /api/schedules/confirm-import-pdf
- * Confirms and executes saving the imported timetables
+ * Confirms and executes saving the imported timetables WITHOUT duplicates or fake slot_* users
  */
 exports.confirmImportPdf = catchAsync(async (req, res) => {
   const { timetables, weekId } = req.body;
@@ -2257,11 +2533,10 @@ exports.confirmImportPdf = catchAsync(async (req, res) => {
     week = await Week.findOne({ isActive: true }).sort({ startDate: -1 });
   if (!week) return error(res, "لا يوجد أسبوع نشط لتعيين الحصص عليه", 404);
 
-  const existingSubjects = await Subject.find();
-  const subjectMap = new Map();
-  existingSubjects.forEach((s) => {
-    subjectMap.set(s.name.trim(), s);
-  });
+  const [existingSubjects, existingTemplates] = await Promise.all([
+    Subject.find(),
+    TimetableTemplate.find({ isActive: true }),
+  ]);
 
   const DAY_NAMES_ORDERED = [
     "الأحد",
@@ -2281,22 +2556,10 @@ exports.confirmImportPdf = catchAsync(async (req, res) => {
   const resolveSubject = async (rawName) => {
     if (!rawName) return existingSubjects[0];
     const clean = rawName.trim();
-    const norm = clean
-      .normalize("NFKC")
-      .replace(/[\u064B-\u065F\u0670]/g, "")
-      .replace(/[إأآا]/g, "ا")
-      .replace(/ى/g, "ي")
-      .replace(/ة/g, "ه")
-      .trim();
+    const norm = normalizeArabic(clean);
 
-    let found = existingSubjects.find((s) => {
-      const sNorm = (s.name || "")
-        .normalize("NFKC")
-        .replace(/[\u064B-\u065F\u0670]/g, "")
-        .replace(/[إأآا]/g, "ا")
-        .replace(/ى/g, "ي")
-        .replace(/ة/g, "ه")
-        .trim();
+    const found = existingSubjects.find((s) => {
+      const sNorm = normalizeArabic(s.name || "");
       return (
         sNorm === norm ||
         (norm.length > 3 && (sNorm.includes(norm) || norm.includes(sNorm)))
@@ -2313,17 +2576,45 @@ exports.confirmImportPdf = catchAsync(async (req, res) => {
       createdBy: req.user._id,
     });
     existingSubjects.push(newDoc);
-    subjectMap.set(clean, newDoc);
     return newDoc;
   };
 
-  let assignedTeachersCount = 0;
-  let vacantTemplatesCount = 0;
-  let totalSchedulesCreated = 0;
+  // Deduplicate batch before writing
+  const dedupedBatch = [];
+  const batchSeenTeachers = new Set();
+  const batchSeenVacantKeys = new Set();
 
   for (const item of timetables) {
     if (item.action === "skip") continue;
 
+    if (item.action === "assign" && item.targetTeacherId) {
+      const tKey = item.targetTeacherId.toString();
+      if (batchSeenTeachers.has(tKey)) continue;
+      batchSeenTeachers.add(tKey);
+      dedupedBatch.push(item);
+    } else {
+      const vKey = normalizeTemplateKey(item.extractedName);
+      if (vKey && batchSeenVacantKeys.has(vKey)) continue;
+      if (vKey) batchSeenVacantKeys.add(vKey);
+      dedupedBatch.push({ ...item, action: "vacant" });
+    }
+  }
+
+  // Index existing templates by normalized name to update instead of duplicating
+  const existingTemplatesByKey = new Map();
+  for (const tpl of existingTemplates) {
+    const key = normalizeTemplateKey(tpl.name);
+    if (key && !existingTemplatesByKey.has(key)) {
+      existingTemplatesByKey.set(key, tpl);
+    }
+  }
+
+  let assignedTeachersCount = 0;
+  let vacantTemplatesCount = 0;
+  let updatedTemplatesCount = 0;
+  let totalSchedulesCreated = 0;
+
+  for (const item of dedupedBatch) {
     // Resolve subject IDs for this timetable
     const resolvedSubjectIds = [];
     for (const subName of item.subjects || []) {
@@ -2333,14 +2624,9 @@ exports.confirmImportPdf = catchAsync(async (req, res) => {
       }
     }
 
-    // ── KEY FIX ──────────────────────────────────────────────────────────────
-    // If action is "assign" but no teacher ID was selected (new teacher not yet
-    // registered), fall through and save as a TimetableTemplate (vacant slot)
-    // so the new teacher can claim it when they register.
-    // ─────────────────────────────────────────────────────────────────────────
     if (item.action === "assign" && item.targetTeacherId) {
       const targetTeacher = await User.findById(item.targetTeacherId);
-      if (targetTeacher) {
+      if (targetTeacher && !/^slot_/i.test(targetTeacher.email || "")) {
         const scheduleOps = [];
         for (const entry of item.entries || []) {
           const subjDoc = await resolveSubject(entry.subjectName);
@@ -2380,7 +2666,6 @@ exports.confirmImportPdf = catchAsync(async (req, res) => {
           totalSchedulesCreated += scheduleOps.length;
         }
 
-        // Add subjects to teacher
         const existingTeacherSubs = (targetTeacher.subjects || []).map((s) =>
           s.toString(),
         );
@@ -2391,110 +2676,47 @@ exports.confirmImportPdf = catchAsync(async (req, res) => {
         await targetTeacher.save({ validateBeforeSave: false });
 
         assignedTeachersCount++;
-      }
-    } else {
-      // ══════════════════════════════════════════════════════════════════════
-      // VACANT TEACHER: create a placeholder User (slot_xxx@school.local) the
-      // same way createVacantSlot does, then write real Schedule records for
-      // that user in the target week.  This means the teacher's periods appear
-      // immediately in the master timetable with their subject names.
-      //
-      // When a real teacher registers they see this slot in "الجداول المتاحة",
-      // claim it, and all Schedule records transfer to their account.
-      // ══════════════════════════════════════════════════════════════════════
-
-      // Find teacher role (cached after first iteration)
-      const teacherRole = await Role.findOne({
-        name: { $regex: /معلم|teacher/i },
-      });
-
-      if (!teacherRole) {
-        // Fallback: save as TimetableTemplate so nothing is lost
-        const templateEntries = [];
-        for (const entry of item.entries || []) {
-          const subjDoc = await resolveSubject(entry.subjectName);
-          templateEntries.push({
-            day: entry.day,
-            period: Number(entry.period),
-            subject: subjDoc ? subjDoc._id : null,
-            className: entry.className || "",
-            room: entry.room || "",
-          });
-        }
-        await TimetableTemplate.create({
-          name: item.extractedName
-            ? `جدول المعلم: ${item.extractedName}`
-            : `جدول شاغر مستورد (${vacantTemplatesCount + 1})`,
-          subjects: resolvedSubjectIds,
-          entries: templateEntries,
-          isClaimed: false,
-          isActive: true,
-          createdBy: req.user._id,
-        });
-        vacantTemplatesCount++;
         continue;
       }
+    }
 
-      // Create placeholder user
-      const slotEmail =
-        "slot_" +
-        Date.now() +
-        "_" +
-        Math.floor(Math.random() * 9999) +
-        "@school.local";
-      const slotPassword = "Temp@" + Math.floor(100000 + Math.random() * 900000);
-
-      const vacantTeacher = await User.create({
-        name: item.extractedName
-          ? item.extractedName.trim()
-          : `معلم شاغر ${vacantTemplatesCount + 1}`,
-        email: slotEmail,
-        password: slotPassword,
-        role: teacherRole._id,
-        subjects: resolvedSubjectIds,
-        isActive: true,
-        isClaimed: false,          // marks this as an unclaimed slot
-        isProfileComplete: false,  // new teacher must complete profile on claim
+    // Store unmatched teacher strictly as a clean TimetableTemplate (NO fake slot_* users!)
+    const templateEntries = [];
+    for (const entry of item.entries || []) {
+      const subjDoc = await resolveSubject(entry.subjectName);
+      templateEntries.push({
+        day: entry.day,
+        period: Number(entry.period),
+        subject: subjDoc ? subjDoc._id : null,
+        className: entry.className || "",
+        room: entry.room || "",
       });
+    }
 
-      // Write Schedule records for this week so slots appear in master timetable
-      const scheduleOps = [];
-      for (const entry of item.entries || []) {
-        const subjDoc = await resolveSubject(entry.subjectName);
-        const dayDate = dayDatesMap[entry.day] || weekStart;
+    const cleanName = cleanTeacherTitle(item.extractedName || "");
+    const key = normalizeTemplateKey(cleanName);
+    const existingTpl = key ? existingTemplatesByKey.get(key) : null;
 
-        scheduleOps.push({
-          updateOne: {
-            filter: {
-              week: week._id,
-              day: entry.day,
-              period: Number(entry.period),
-              teacher: vacantTeacher._id,
-            },
-            update: {
-              $set: {
-                week: week._id,
-                day: entry.day,
-                period: Number(entry.period),
-                dayDate,
-                subject: subjDoc ? subjDoc._id : null,
-                teacher: vacantTeacher._id,
-                className: entry.className || "",
-                room: entry.room || "",
-                createdBy: req.user._id,
-                updatedBy: req.user._id,
-              },
-            },
-            upsert: true,
-          },
-        });
-      }
-
-      if (scheduleOps.length > 0) {
-        await Schedule.bulkWrite(scheduleOps);
-        totalSchedulesCreated += scheduleOps.length;
-      }
-
+    if (existingTpl) {
+      const existingSubIds = (existingTpl.subjects || []).map((s) =>
+        s.toString(),
+      );
+      existingTpl.subjects = [
+        ...new Set([...existingSubIds, ...resolvedSubjectIds]),
+      ];
+      existingTpl.entries = templateEntries;
+      await existingTpl.save();
+      updatedTemplatesCount++;
+    } else {
+      const createdTpl = await TimetableTemplate.create({
+        name: cleanName || `شاغر مستورد (${vacantTemplatesCount + 1})`,
+        subjects: resolvedSubjectIds,
+        entries: templateEntries,
+        isClaimed: false,
+        isActive: true,
+        createdBy: req.user._id,
+      });
+      if (key) existingTemplatesByKey.set(key, createdTpl);
       vacantTemplatesCount++;
     }
   }
@@ -2503,7 +2725,7 @@ exports.confirmImportPdf = catchAsync(async (req, res) => {
     req,
     action: "CREATE",
     module: "schedules",
-    description: `استيراد جداول من ملف PDF: تم تعيين ${assignedTeachersCount} معلم، وإنشاء ${vacantTemplatesCount} جدول شاغر جديد (${totalSchedulesCreated} حصة).`,
+    description: `استيراد جداول PDF: تعيين ${assignedTeachersCount} معلم، إنشاء ${vacantTemplatesCount} شاغر جديد، تحديث ${updatedTemplatesCount} شاغر موجود (${totalSchedulesCreated} حصة).`,
     targetModel: "TimetableTemplate",
   });
 
@@ -2512,10 +2734,11 @@ exports.confirmImportPdf = catchAsync(async (req, res) => {
     {
       assignedTeachersCount,
       vacantTemplatesCount,
+      updatedTemplatesCount,
       totalSchedulesCreated,
       week,
     },
-    `تم استيراد الجداول بنجاح 🎉 (${assignedTeachersCount} معلم تم تعيينهم، ${vacantTemplatesCount} جدول شاغر متاح للمعلّمين الجدد)`,
+    `تم الاستيراد بدون تكرار 🎉 (تعيين ${assignedTeachersCount} معلم، ${vacantTemplatesCount} شاغر جديد، تحديث ${updatedTemplatesCount} شاغر)`,
   );
 });
 

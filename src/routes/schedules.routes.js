@@ -112,6 +112,11 @@ router.post(
   requirePermission(["schedules.create", "schedules.edit"]),
   schedulesController.createTemplate,
 );
+router.post(
+  "/templates/cleanup",
+  requirePermission(["schedules.create", "schedules.edit"]),
+  schedulesController.cleanupDuplicateTemplates,
+);
 router.get("/templates/:id", schedulesController.getTemplateById);
 router.put(
   "/templates/:id",
