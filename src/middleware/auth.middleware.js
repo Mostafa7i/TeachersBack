@@ -51,6 +51,7 @@ const protect = catchAsync(async (req, res, next) => {
     }
 
     req.user = currentUser;
+    req.tokenIat = decoded.iat || null;
     next();
   } catch (err) {
     return error(res, 'جلسة العمل غير صالحة أو منتهية الصلاحية. يرجى تسجيل الدخول مجدداً.', 401);

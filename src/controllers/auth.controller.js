@@ -1,4 +1,4 @@
-﻿const jwt = require("jsonwebtoken");
+const jwt = require("jsonwebtoken");
 const User = require("../models/User.model");
 const Role = require("../models/Role.model");
 const Subject = require("../models/Subject.model");
@@ -6,15 +6,28 @@ const catchAsync = require("../utils/catchAsync");
 const { success, error } = require("../utils/apiResponse");
 const { createAuditLog } = require("../middleware/auditLog.middleware");
 
+const SESSION_DAYS = 90;
+
 const signToken = (id) => {
   return jwt.sign(
     { id },
     process.env.JWT_SECRET ||
       "school_schedule_super_secret_jwt_key_2024_change_me",
     {
-      expiresIn: process.env.JWT_EXPIRES_IN || "7d",
+      expiresIn: process.env.JWT_EXPIRES_IN || `${SESSION_DAYS}d`,
     },
   );
+};
+
+const getSessionCookieOptions = () => {
+  const isProd = process.env.NODE_ENV === "production";
+  return {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: isProd ? "none" : "lax",
+    maxAge: SESSION_DAYS * 24 * 60 * 60 * 1000, // 90 days
+    path: "/",
+  };
 };
 
 const sendTokenResponse = (
@@ -25,14 +38,7 @@ const sendTokenResponse = (
 ) => {
   const token = signToken(user._id);
 
-  const cookieOptions = {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: process.env.NODE_ENV === "production" ? "strict" : "lax",
-    maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-  };
-
-  res.cookie("token", token, cookieOptions);
+  res.cookie("token", token, getSessionCookieOptions());
 
   return success(
     res,
@@ -93,8 +99,12 @@ exports.login = catchAsync(async (req, res) => {
 });
 
 exports.logout = catchAsync(async (req, res) => {
+  const isProd = process.env.NODE_ENV === "production";
   res.cookie("token", "", {
     httpOnly: true,
+    secure: isProd,
+    sameSite: isProd ? "none" : "lax",
+    path: "/",
     expires: new Date(0),
   });
 
@@ -123,7 +133,23 @@ exports.getMe = catchAsync(async (req, res) => {
     })
     .populate("subjects", "name nameEn code color");
 
-  return success(res, user, "تم جلب بيانات المستخدم بنجاح.");
+  // Sliding session refresh: if token is older than 7 days, silently renew for another 90 days
+  let refreshedToken = null;
+  if (req.tokenIat) {
+    const tokenAgeSeconds = Math.floor(Date.now() / 1000) - req.tokenIat;
+    if (tokenAgeSeconds > 7 * 24 * 60 * 60) {
+      refreshedToken = signToken(req.user._id);
+      res.cookie("token", refreshedToken, getSessionCookieOptions());
+    }
+  }
+
+  return success(
+    res,
+    user,
+    "تم جلب بيانات المستخدم بنجاح.",
+    200,
+    refreshedToken ? { refreshedToken } : null,
+  );
 });
 
 exports.updateProfile = catchAsync(async (req, res) => {
