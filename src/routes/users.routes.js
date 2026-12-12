@@ -10,8 +10,26 @@ const router = express.Router();
 router.use(protect);
 
 const userValidation = [
-  body("name").trim().notEmpty().withMessage("اسم المستخدم مطلوب"),
-  body("email").isEmail().withMessage("البريد الإلكتروني غير صحيح"),
+  body("name").trim().notEmpty().withMessage("الاسم الكامل مطلوب"),
+  body("email")
+    .optional({ checkFalsy: true })
+    .isEmail()
+    .withMessage("البريد الإلكتروني غير صحيح"),
+  body("username")
+    .optional({ checkFalsy: true })
+    .trim()
+    .isLength({ min: 3, max: 50 })
+    .withMessage("اسم المستخدم يجب أن يكون بين 3 و50 حرفاً")
+    .matches(/^[a-zA-Z0-9._-]+$/)
+    .withMessage("اسم المستخدم يقبل أحرف إنجليزية وأرقام و(. _ -) فقط"),
+  body().custom((_, { req }) => {
+    const hasEmail = Boolean(req.body?.email?.trim());
+    const hasUsername = Boolean(req.body?.username?.trim());
+    if (!hasEmail && !hasUsername) {
+      throw new Error("يرجى إدخال اسم المستخدم أو البريد الإلكتروني");
+    }
+    return true;
+  }),
   body("password")
     .if(body("password").exists())
     .isLength({ min: 6 })

@@ -21,8 +21,19 @@ const loginLimiter = rateLimit({
 });
 
 const loginValidation = [
-  body('email').isEmail().withMessage('يرجى إدخال بريد إلكتروني صحيح'),
   body('password').notEmpty().withMessage('كلمة المرور مطلوبة'),
+  body().custom((value, { req }) => {
+    const id = (
+      req.body?.identifier ||
+      req.body?.email ||
+      req.body?.username ||
+      ''
+    ).trim();
+    if (!id) {
+      throw new Error('يرجى إدخال اسم المستخدم أو البريد الإلكتروني');
+    }
+    return true;
+  }),
 ];
 
 router.post('/login', loginLimiter, validate(loginValidation), authController.login);

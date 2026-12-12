@@ -3,6 +3,7 @@ const Role = require("../models/Role.model");
 const catchAsync = require("../utils/catchAsync");
 const { success, error } = require("../utils/apiResponse");
 const { createAuditLog } = require("../middleware/auditLog.middleware");
+const { assignTemplateToUser } = require("../utils/assignTemplateHelper");
 
 exports.getAll = catchAsync(async (req, res) => {
   const isAll =
@@ -22,7 +23,11 @@ exports.getAll = catchAsync(async (req, res) => {
 
   if (req.query.search) {
     const searchRegex = new RegExp(req.query.search, "i");
-    query.$or = [{ name: searchRegex }, { email: searchRegex }];
+    query.$or = [
+      { name: searchRegex },
+      { email: searchRegex },
+      { username: searchRegex },
+    ];
   }
 
   if (req.query.role) {
@@ -102,13 +107,43 @@ exports.getById = catchAsync(async (req, res) => {
 });
 
 exports.create = catchAsync(async (req, res) => {
-  const { name, email, password, role, subjects, isActive } = req.body;
+  const {
+    name,
+    username,
+    email,
+    password,
+    role,
+    subjects,
+    isActive,
+    templateId,
+    weekId,
+  } = req.body;
 
-  const existingUser = await User.findOne({
-    email: email.toLowerCase().trim(),
-  });
-  if (existingUser) {
-    return error(res, "البريد الإلكتروني مسجل مسبقاً لمستخدم آخر", 400);
+  const cleanUsername = username ? username.toLowerCase().trim() : "";
+  let cleanEmail = email ? email.toLowerCase().trim() : "";
+
+  if (!cleanEmail && cleanUsername) {
+    cleanEmail = `${cleanUsername}@teacher.local`;
+  }
+
+  if (!cleanEmail && !cleanUsername) {
+    return error(res, "يرجى إدخال اسم المستخدم أو البريد الإلكتروني", 400);
+  }
+
+  if (cleanUsername) {
+    const existingUsername = await User.findOne({ username: cleanUsername });
+    if (existingUsername) {
+      return error(res, "اسم المستخدم مستخدم بالفعل، اختر اسماً آخر", 400);
+    }
+  }
+
+  const existingEmail = await User.findOne({ email: cleanEmail });
+  if (existingEmail) {
+    if (!email && cleanUsername) {
+      cleanEmail = `${cleanUsername}.${Date.now().toString().slice(-4)}@teacher.local`;
+    } else {
+      return error(res, "البريد الإلكتروني مسجل مسبقاً لمستخدم آخر", 400);
+    }
   }
 
   const roleExists = await Role.findById(role);
@@ -118,13 +153,36 @@ exports.create = catchAsync(async (req, res) => {
 
   const user = await User.create({
     name: name.trim(),
-    email: email.toLowerCase().trim(),
+    ...(cleanUsername ? { username: cleanUsername } : {}),
+    email: cleanEmail,
     password,
     role,
     subjects: subjects || [],
     isActive: isActive !== undefined ? isActive : true,
+    isProfileComplete: true,
     createdBy: req.user._id,
   });
+
+  let assignedTemplateInfo = null;
+  if (templateId) {
+    try {
+      const assignRes = await assignTemplateToUser({
+        templateId,
+        targetUser: user,
+        weekId,
+        actorId: req.user._id,
+      });
+      assignedTemplateInfo = {
+        templateId: assignRes.template._id,
+        templateName: assignRes.template.name,
+        schedulesCreated: assignRes.schedulesCreated,
+        weekLabel: assignRes.week.label,
+      };
+    } catch (assignErr) {
+      // Do not fail account creation if template claim fails; report clearly
+      console.error("Assign template on user create error:", assignErr.message);
+    }
+  }
 
   const createdUser = await User.findById(user._id)
     .populate("role", "name isSystem")
@@ -134,21 +192,45 @@ exports.create = catchAsync(async (req, res) => {
     req,
     action: "CREATE",
     module: "users",
-    description: `إنشاء مستخدم جديد: ${user.name} (${user.email}) بالدور: ${roleExists.name}`,
+    description: `إنشاء مستخدم جديد: ${user.name} (${cleanUsername || user.email}) بالدور: ${roleExists.name}${assignedTemplateInfo ? ` وتعيين جدول: ${assignedTemplateInfo.templateName}` : ""}`,
     targetId: user._id,
     targetModel: "User",
     newValue: createdUser,
   });
 
-  return success(res, createdUser, "تم إنشاء المستخدم بنجاح", 201);
+  return success(
+    res,
+    {
+      ...createdUser.toObject(),
+      assignedTemplateInfo,
+    },
+    assignedTemplateInfo
+      ? `تم إنشاء الحساب وتعيين جدول "${assignedTemplateInfo.templateName}" بنجاح ✅`
+      : "تم إنشاء المستخدم بنجاح ✅",
+    201,
+  );
 });
 
 exports.update = catchAsync(async (req, res) => {
-  const { name, email, role, subjects, isActive } = req.body;
+  const { name, username, email, role, subjects, isActive } = req.body;
 
   const user = await User.findById(req.params.id);
   if (!user) {
     return error(res, "المستخدم غير موجود", 404);
+  }
+
+  // Update username if provided
+  if (username !== undefined) {
+    const cleanUsername = username.toLowerCase().trim();
+    if (cleanUsername && cleanUsername !== user.username) {
+      const existingUsername = await User.findOne({ username: cleanUsername });
+      if (existingUsername) {
+        return error(res, "اسم المستخدم مستخدم بالفعل لمستخدم آخر", 400);
+      }
+      user.username = cleanUsername;
+    } else if (!cleanUsername) {
+      user.username = undefined;
+    }
   }
 
   // Prevent changing email to an already existing one

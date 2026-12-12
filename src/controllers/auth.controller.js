@@ -52,13 +52,22 @@ const sendTokenResponse = (
 };
 
 exports.login = catchAsync(async (req, res) => {
-  const { email, password } = req.body;
+  const { identifier, email, username, password } = req.body;
+  const rawIdentifier = String(identifier || email || username || "")
+    .toLowerCase()
+    .trim();
 
-  if (!email || !password) {
-    return error(res, "يرجى تقديم البريد الإلكتروني وكلمة المرور.", 400);
+  if (!rawIdentifier || !password) {
+    return error(
+      res,
+      "يرجى تقديم اسم المستخدم أو البريد الإلكتروني وكلمة المرور.",
+      400,
+    );
   }
 
-  const user = await User.findOne({ email: email.toLowerCase().trim() })
+  const user = await User.findOne({
+    $or: [{ email: rawIdentifier }, { username: rawIdentifier }],
+  })
     .select("+password")
     .populate({
       path: "role",
@@ -70,7 +79,11 @@ exports.login = catchAsync(async (req, res) => {
     .populate("subjects", "name nameEn code color");
 
   if (!user || !(await user.comparePassword(password))) {
-    return error(res, "البريد الإلكتروني أو كلمة المرور غير صحيحة.", 401);
+    return error(
+      res,
+      "اسم المستخدم / البريد الإلكتروني أو كلمة المرور غير صحيحة.",
+      401,
+    );
   }
 
   if (!user.isActive) {

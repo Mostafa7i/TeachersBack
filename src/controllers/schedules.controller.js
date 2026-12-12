@@ -12,6 +12,7 @@ const {
   cleanTeacherTitle,
   matchTeacherToUser,
 } = require("../utils/pdfTimetableParser");
+const { assignTemplateToUser } = require("../utils/assignTemplateHelper");
 
 const normalizeTemplateKey = (name) => normalizeArabic(cleanTeacherTitle(name));
 const catchAsync = require("../utils/catchAsync");
@@ -2262,97 +2263,35 @@ exports.claimTemplate = catchAsync(async (req, res) => {
 exports.assignTemplateToTeacher = catchAsync(async (req, res) => {
   const { teacherId, weekId } = req.body;
 
-  const template = await TimetableTemplate.findById(req.params.id).populate(
-    "entries.subject",
-    "_id",
-  );
-
-  if (!template) return error(res, "الجدول الشاغر غير موجود", 404);
-  if (template.isClaimed) return error(res, "تم اختيار هذا الجدول مسبقاً", 409);
-
-  const User = require("../models/User.model");
-  const targetTeacher = await User.findById(teacherId);
+  const UserModel = require("../models/User.model");
+  const targetTeacher = await UserModel.findById(teacherId);
   if (!targetTeacher) return error(res, "المعلم المستهدف غير موجود", 404);
 
-  // Resolve week
-  let week = null;
-  if (weekId) week = await Week.findById(weekId);
-  if (!week)
-    week = await Week.findOne({ isActive: true }).sort({ startDate: -1 });
-  if (!week) return error(res, "لا يوجد أسبوع نشط", 404);
+  try {
+    const { template, schedulesCreated } = await assignTemplateToUser({
+      templateId: req.params.id,
+      targetUser: targetTeacher,
+      weekId,
+      actorId: req.user._id,
+    });
 
-  const weekStart = new Date(week.startDate);
-  const DAY_NAMES_ORDERED = [
-    "الأحد",
-    "الإثنين",
-    "الثلاثاء",
-    "الأربعاء",
-    "الخميس",
-  ];
-  const dayDatesMap = {};
-  DAY_NAMES_ORDERED.forEach((d, i) => {
-    const date = new Date(weekStart);
-    date.setDate(weekStart.getDate() + i);
-    dayDatesMap[d] = date;
-  });
+    await createAuditLog({
+      req,
+      action: "UPDATE",
+      module: "schedules",
+      description: `عيّن المشرف ${req.user.name} الجدول "${template.name}" للمعلم ${targetTeacher.name} (${schedulesCreated} حصة)`,
+      targetId: template._id,
+      targetModel: "TimetableTemplate",
+    });
 
-  const scheduleOps = template.entries.map((entry) => ({
-    updateOne: {
-      filter: {
-        week: week._id,
-        day: entry.day,
-        period: entry.period,
-        teacher: targetTeacher._id,
-      },
-      update: {
-        $set: {
-          week: week._id,
-          day: entry.day,
-          period: entry.period,
-          dayDate: dayDatesMap[entry.day] || weekStart,
-          subject: entry.subject?._id || entry.subject,
-          teacher: targetTeacher._id,
-          className: entry.className || "",
-          room: entry.room || "",
-          createdBy: req.user._id,
-        },
-      },
-      upsert: true,
-    },
-  }));
-
-  if (scheduleOps.length > 0) await Schedule.bulkWrite(scheduleOps);
-
-  // Merge subjects
-  const templateSubjects = template.subjects.map((s) => s.toString());
-  const existingSubjects = (targetTeacher.subjects || []).map((s) =>
-    s.toString(),
-  );
-  targetTeacher.subjects = [
-    ...new Set([...existingSubjects, ...templateSubjects]),
-  ];
-  await targetTeacher.save({ validateBeforeSave: false });
-
-  // Mark claimed
-  template.isClaimed = true;
-  template.claimedBy = targetTeacher._id;
-  template.claimedAt = new Date();
-  await template.save();
-
-  await createAuditLog({
-    req,
-    action: "UPDATE",
-    module: "schedules",
-    description: `عيّن المشرف ${req.user.name} الجدول "${template.name}" للمعلم ${targetTeacher.name} (${scheduleOps.length} حصة)`,
-    targetId: template._id,
-    targetModel: "TimetableTemplate",
-  });
-
-  return success(
-    res,
-    { targetTeacher, schedulesCreated: scheduleOps.length },
-    `تم تعيين الجدول "${template.name}" للمعلم ${targetTeacher.name} بنجاح ✅`,
-  );
+    return success(
+      res,
+      { targetTeacher, schedulesCreated },
+      `تم تعيين الجدول "${template.name}" للمعلم ${targetTeacher.name} بنجاح ✅`,
+    );
+  } catch (err) {
+    return error(res, err.message || "فشل تعيين الجدول", err.statusCode || 400);
+  }
 });
 
 /**
