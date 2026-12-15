@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { sectionScopePlugin } = require('../utils/sectionContext');
 
 const scheduleSchema = new mongoose.Schema(
   {
@@ -131,6 +132,8 @@ const scheduleSchema = new mongoose.Schema(
     },
   }
 );
+
+scheduleSchema.plugin(sectionScopePlugin);
 
 // Compound index to quickly find cells and avoid duplicates per week+day+period+teacher
 scheduleSchema.index({ week: 1, teacher: 1 });

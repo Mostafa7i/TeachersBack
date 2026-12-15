@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { sectionScopePlugin } = require("../utils/sectionContext");
 
 const { Schema } = mongoose;
 
@@ -131,6 +132,8 @@ feedbackSchema.pre("findOneAndUpdate", function (next) {
 
   next();
 });
+
+feedbackSchema.plugin(sectionScopePlugin);
 
 const Feedback =
   mongoose.models.Feedback || mongoose.model("Feedback", feedbackSchema);

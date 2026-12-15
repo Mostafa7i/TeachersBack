@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { sectionScopePlugin } = require("../utils/sectionContext");
 
 const schoolSettingsSchema = new mongoose.Schema(
   {
@@ -97,5 +98,7 @@ const schoolSettingsSchema = new mongoose.Schema(
     timestamps: true,
   },
 );
+
+schoolSettingsSchema.plugin(sectionScopePlugin);
 
 module.exports = mongoose.model("SchoolSettings", schoolSettingsSchema);

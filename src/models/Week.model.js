@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { sectionScopePlugin } = require('../utils/sectionContext');
 
 const ALL_DAYS = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
 
@@ -50,7 +51,8 @@ const weekSchema = new mongoose.Schema(
   }
 );
 
-weekSchema.index({ academicYear: 1, weekNumber: 1 }, { unique: true });
+weekSchema.plugin(sectionScopePlugin);
+weekSchema.index({ section: 1, academicYear: 1, weekNumber: 1 }, { unique: true });
 
 module.exports = mongoose.model('Week', weekSchema);
 

@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const bcrypt = require("bcryptjs");
+const { sectionScopePlugin } = require("../utils/sectionContext");
 
 const userSchema = new mongoose.Schema(
   {
@@ -10,8 +11,6 @@ const userSchema = new mongoose.Schema(
     },
     username: {
       type: String,
-      unique: true,
-      sparse: true,
       lowercase: true,
       trim: true,
       index: true,
@@ -19,7 +18,6 @@ const userSchema = new mongoose.Schema(
     email: {
       type: String,
       required: [true, "البريد الإلكتروني مطلوب"],
-      unique: true,
       lowercase: true,
       trim: true,
       index: true,
@@ -86,6 +84,11 @@ const userSchema = new mongoose.Schema(
       ref: "User",
       default: null,
     },
+    isPlatformAdmin: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
   },
   {
     timestamps: true,
@@ -98,6 +101,12 @@ const userSchema = new mongoose.Schema(
   },
 );
 
+userSchema.plugin(sectionScopePlugin);
+userSchema.index({ section: 1, email: 1 }, { unique: true });
+userSchema.index(
+  { section: 1, username: 1 },
+  { unique: true, partialFilterExpression: { username: { $type: "string" } } },
+);
 userSchema.index({ role: 1, isActive: 1 });
 userSchema.index({ isClaimed: 1, role: 1 });
 

@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { sectionScopePlugin } = require('../utils/sectionContext');
 
 const entrySchema = new mongoose.Schema(
   {
@@ -28,5 +29,7 @@ const timetableTemplateSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+timetableTemplateSchema.plugin(sectionScopePlugin);
 
 module.exports = mongoose.model('TimetableTemplate', timetableTemplateSchema);

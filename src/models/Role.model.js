@@ -1,11 +1,11 @@
 const mongoose = require('mongoose');
+const { sectionScopePlugin } = require('../utils/sectionContext');
 
 const roleSchema = new mongoose.Schema(
   {
     name: {
       type: String,
       required: [true, 'اسم الدور مطلوب'],
-      unique: true,
       trim: true,
     },
     description: {
@@ -27,5 +27,8 @@ const roleSchema = new mongoose.Schema(
     timestamps: true,
   }
 );
+
+roleSchema.plugin(sectionScopePlugin);
+roleSchema.index({ section: 1, name: 1 }, { unique: true });
 
 module.exports = mongoose.model('Role', roleSchema);

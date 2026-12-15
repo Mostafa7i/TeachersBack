@@ -5,6 +5,7 @@ const Subject = require("../models/Subject.model");
 const catchAsync = require("../utils/catchAsync");
 const { success, error } = require("../utils/apiResponse");
 const { createAuditLog } = require("../middleware/auditLog.middleware");
+const { SCHOOL_SECTIONS, SECTION_META } = require("../constants/sections");
 
 const SESSION_DAYS = 90;
 
@@ -65,20 +66,71 @@ exports.login = catchAsync(async (req, res) => {
     );
   }
 
-  const user = await User.findOne({
-    $or: [{ email: rawIdentifier }, { username: rawIdentifier }],
-  })
-    .select("+password")
-    .populate({
-      path: "role",
-      populate: {
-        path: "permissions",
-        select: "name module action",
-      },
-    })
-    .populate("subjects", "name nameEn code color");
+  const activeSection = req.section || "middle";
+  const identifierQuery = { $or: [{ email: rawIdentifier }, { username: rawIdentifier }] };
 
-  if (!user || !(await user.comparePassword(password))) {
+  let user = null;
+  if (activeSection === "platform") {
+    user = await User.findOne({ isPlatformAdmin: true, ...identifierQuery })
+      .setOptions({ skipSectionScope: true })
+      .select("+password")
+      .populate({
+        path: "role",
+        populate: { path: "permissions", select: "name module action" },
+      })
+      .populate("subjects", "name nameEn code color");
+  } else {
+    user = await User.findOne({ section: activeSection, ...identifierQuery })
+      .setOptions({ skipSectionScope: true })
+      .select("+password")
+      .populate({
+        path: "role",
+        populate: { path: "permissions", select: "name module action" },
+      })
+      .populate("subjects", "name nameEn code color");
+
+    // Also allow Platform Manager to log in cleanly from root /login
+    if (!user) {
+      user = await User.findOne({ isPlatformAdmin: true, ...identifierQuery })
+        .setOptions({ skipSectionScope: true })
+        .select("+password")
+        .populate({
+          path: "role",
+          populate: { path: "permissions", select: "name module action" },
+        })
+        .populate("subjects", "name nameEn code color");
+    }
+  }
+
+  if (!user) {
+    // Check if account exists in another school section to guide the user to the right URL
+    const otherSectionUser = await User.findOne({
+      section: { $in: SCHOOL_SECTIONS },
+      ...identifierQuery,
+    })
+      .setOptions({ skipSectionScope: true })
+      .select("section")
+      .lean();
+
+    if (otherSectionUser && otherSectionUser.section !== activeSection) {
+      const targetMeta = SECTION_META[otherSectionUser.section];
+      return res.status(403).json({
+        success: false,
+        message: `هذا الحساب مسجل في (${targetMeta.label}). يرجى تسجيل الدخول من بوابة القسم الصحيح.`,
+        wrongSection: otherSectionUser.section,
+        wrongSectionLabel: targetMeta.label,
+        redirectLoginPath: `${targetMeta.routePrefix}/login`,
+      });
+    }
+
+    return error(
+      res,
+      "اسم المستخدم / البريد الإلكتروني أو كلمة المرور غير صحيحة.",
+      401,
+    );
+  }
+
+  if (!(await user.comparePassword(password))) {
     return error(
       res,
       "اسم المستخدم / البريد الإلكتروني أو كلمة المرور غير صحيحة.",
@@ -137,6 +189,7 @@ exports.logout = catchAsync(async (req, res) => {
 
 exports.getMe = catchAsync(async (req, res) => {
   const user = await User.findById(req.user._id)
+    .setOptions({ skipSectionScope: true })
     .populate({
       path: "role",
       populate: {
@@ -171,7 +224,7 @@ exports.updateProfile = catchAsync(async (req, res) => {
 
   const { phone, subjectIds } = req.body;
 
-  const user = await User.findById(req.user._id);
+  const user = await User.findById(req.user._id).setOptions({ skipSectionScope: true });
   if (!user) return error(res, "المستخدم غير موجود.", 404);
 
   const previousName = user.name;
@@ -189,6 +242,7 @@ exports.updateProfile = catchAsync(async (req, res) => {
   await user.save({ validateBeforeSave: false });
 
   const populatedUser = await User.findById(user._id)
+    .setOptions({ skipSectionScope: true })
     .populate({
       path: "role",
       populate: {
@@ -225,7 +279,9 @@ exports.changePassword = catchAsync(async (req, res) => {
     return error(res, "يجب ألا تقل كلمة المرور الجديدة عن 6 أحرف.", 400);
   }
 
-  const user = await User.findById(req.user._id).select("+password");
+  const user = await User.findById(req.user._id)
+    .setOptions({ skipSectionScope: true })
+    .select("+password");
 
   if (!(await user.comparePassword(currentPassword))) {
     return error(res, "كلمة المرور الحالية غير صحيحة.", 400);
@@ -292,11 +348,16 @@ exports.googleAuth = catchAsync(async (req, res) => {
   }
 
   email = email.toLowerCase().trim();
+  const activeSection = req.section || "middle";
 
-  // Find existing user by email or googleId
+  // Find existing user in the active section (or platform admin on /platform)
   let user = await User.findOne({
+    ...(activeSection === "platform"
+      ? { isPlatformAdmin: true }
+      : { section: activeSection }),
     $or: [{ email }, ...(googleId ? [{ googleId }] : [])],
   })
+    .setOptions({ skipSectionScope: true })
     .populate({
       path: "role",
       populate: {
@@ -309,10 +370,42 @@ exports.googleAuth = catchAsync(async (req, res) => {
   let isNewUser = false;
 
   if (!user) {
+    if (activeSection === "platform") {
+      return error(
+        res,
+        "لا يوجد حساب مدير منصة مسجل بهذا البريد الإلكتروني.",
+        403,
+      );
+    }
+
+    // Prevent accidental duplicate registration in the wrong school section
+    if (!req.body?.confirmNewSection) {
+      const otherSectionUser = await User.findOne({
+        section: { $in: SCHOOL_SECTIONS, $ne: activeSection },
+        $or: [{ email }, ...(googleId ? [{ googleId }] : [])],
+      })
+        .setOptions({ skipSectionScope: true })
+        .select("section")
+        .lean();
+
+      if (otherSectionUser) {
+        const targetMeta = SECTION_META[otherSectionUser.section];
+        return res.status(409).json({
+          success: false,
+          message: `بريدك الإلكتروني (${email}) مسجل مسبقاً في (${targetMeta.label}). هل فتحت رابط قسم خاطئ؟`,
+          wrongSection: otherSectionUser.section,
+          wrongSectionLabel: targetMeta.label,
+          redirectLoginPath: `${targetMeta.routePrefix}/login`,
+          canCreateInNewSection: true,
+        });
+      }
+    }
+
     isNewUser = true;
 
-    // Find default teacher role
+    // Find default teacher role for this section
     let teacherRole = await Role.findOne({
+      section: activeSection,
       $or: [{ name: { $regex: /معلم|teacher/i } }, { isSystem: false }],
     });
 
@@ -321,12 +414,14 @@ exports.googleAuth = catchAsync(async (req, res) => {
       await ensureSystemInit();
       teacherRole =
         (await Role.findOne({
+          section: activeSection,
           $or: [{ name: { $regex: /معلم|teacher/i } }, { isSystem: false }],
-        })) || (await Role.findOne({}));
+        })) || (await Role.findOne({ section: activeSection }));
     }
 
     if (!teacherRole) {
       teacherRole = await Role.create({
+        section: activeSection,
         name: "معلم (Teacher)",
         description: "معلم مادة - صلاحيات تلقائية",
         permissions: [],
@@ -334,8 +429,9 @@ exports.googleAuth = catchAsync(async (req, res) => {
       });
     }
 
-    // Create new Teacher user with isProfileComplete = false
+    // Create new Teacher user scoped to this section
     user = await User.create({
+      section: activeSection,
       name: name || "معلم جديد",
       email,
       googleId: googleId || `google_${Date.now()}`,
@@ -349,6 +445,7 @@ exports.googleAuth = catchAsync(async (req, res) => {
     });
 
     user = await User.findById(user._id)
+      .setOptions({ skipSectionScope: true })
       .populate({
         path: "role",
         populate: {
@@ -453,7 +550,7 @@ exports.completeProfile = catchAsync(async (req, res) => {
     return error(res, "المواد الدراسية المختارة غير صالحة.", 400);
   }
 
-  const userDoc = await User.findById(user._id);
+  const userDoc = await User.findById(user._id).setOptions({ skipSectionScope: true });
   if (!userDoc) {
     return error(res, "المستخدم غير موجود.", 404);
   }
@@ -468,6 +565,7 @@ exports.completeProfile = catchAsync(async (req, res) => {
   await userDoc.save({ validateBeforeSave: false });
 
   const populatedUser = await User.findById(userDoc._id)
+    .setOptions({ skipSectionScope: true })
     .populate({
       path: "role",
       populate: {

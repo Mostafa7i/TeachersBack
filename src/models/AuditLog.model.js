@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { sectionScopePlugin } = require('../utils/sectionContext');
 
 const auditLogSchema = new mongoose.Schema(
   {
@@ -58,6 +59,7 @@ const auditLogSchema = new mongoose.Schema(
   }
 );
 
+auditLogSchema.plugin(sectionScopePlugin);
 auditLogSchema.index({ createdAt: -1 });
 
 module.exports = mongoose.model('AuditLog', auditLogSchema);

@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { sectionScopePlugin } = require('../utils/sectionContext');
 
 const notificationSchema = new mongoose.Schema(
   {
@@ -49,6 +50,7 @@ const notificationSchema = new mongoose.Schema(
   }
 );
 
+notificationSchema.plugin(sectionScopePlugin);
 notificationSchema.index({ recipient: 1, isRead: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Notification', notificationSchema);

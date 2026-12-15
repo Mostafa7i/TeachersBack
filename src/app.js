@@ -6,6 +6,7 @@ const morgan = require("morgan");
 const mongoSanitize = require("express-mongo-sanitize");
 const path = require("path");
 const { error } = require("./utils/apiResponse");
+const { sectionContextMiddleware } = require("./utils/sectionContext");
 
 const app = express();
 app.set("trust proxy", 1);
@@ -37,7 +38,7 @@ app.use(
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "X-School-Section"],
   }),
 );
 
@@ -58,7 +59,10 @@ if (process.env.NODE_ENV === "development") {
   app.use(morgan("dev"));
 }
 
-// 6) Static uploads folder
+// 6) Section isolation context (middle | ebtday | thanawy | platform)
+app.use(sectionContextMiddleware);
+
+// 7) Static uploads folder
 app.use("/uploads", express.static(path.join(__dirname, "../uploads")));
 
 // 7) Health Check
@@ -83,6 +87,7 @@ app.use("/api/ai", require("./routes/ai.routes"));
 app.use("/api/school-settings", require("./routes/schoolSettings.routes"));
 app.use("/api/audit-logs", require("./routes/auditLogs.routes"));
 app.use("/api/notifications", require("./routes/notifications.routes"));
+app.use("/api/platform", require("./routes/platform.routes"));
 
 // 9) 404 Route Handler
 app.all("*", (req, res) => {

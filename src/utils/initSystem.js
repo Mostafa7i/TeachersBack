@@ -2,7 +2,15 @@ const Permission = require("../models/Permission.model");
 const Role = require("../models/Role.model");
 const Subject = require("../models/Subject.model");
 const User = require("../models/User.model");
+const Week = require("../models/Week.model");
+const Schedule = require("../models/Schedule.model");
+const TimetableTemplate = require("../models/TimetableTemplate.model");
 const SchoolSettings = require("../models/SchoolSettings.model");
+const Feedback = require("../models/Feedback.model");
+const Notification = require("../models/Notification.model");
+const AuditLog = require("../models/AuditLog.model");
+const { SCHOOL_SECTIONS, SECTION_META } = require("../constants/sections");
+const { runWithSection } = require("./sectionContext");
 
 const DEFAULT_PERMISSIONS = [
   // Schedules
@@ -217,12 +225,66 @@ const REQUIRED_SUBJECTS = [
 ];
 
 /**
- * Ensures all fundamental database collections (Permissions, Roles, Admin User, Subjects, Settings)
- * are populated and ready for production on Vercel / local development.
+ * Safely drops legacy single-tenant unique indexes and backfills `section: "middle"`
+ * for existing documents without deleting or overwriting any existing data.
+ */
+const migrateLegacyToMultiSection = async () => {
+  const dropIfExists = async (model, indexName) => {
+    try {
+      await model.collection.dropIndex(indexName);
+    } catch {
+      // Index doesn't exist or already dropped
+    }
+  };
+
+  await Promise.all([
+    dropIfExists(User, "email_1"),
+    dropIfExists(User, "username_1"),
+    dropIfExists(Role, "name_1"),
+    dropIfExists(Subject, "code_1"),
+    dropIfExists(Week, "academicYear_1_weekNumber_1"),
+  ]);
+
+  const modelsToBackfill = [
+    User,
+    Role,
+    Subject,
+    Week,
+    Schedule,
+    TimetableTemplate,
+    SchoolSettings,
+    Feedback,
+    Notification,
+    AuditLog,
+  ];
+
+  await Promise.all(
+    modelsToBackfill.map((Model) =>
+      Model.updateMany(
+        { section: { $exists: false } },
+        { $set: { section: "middle" } },
+      ).setOptions({ skipSectionScope: true }),
+    ),
+  );
+
+  await Promise.all([
+    User.syncIndexes(),
+    Role.syncIndexes(),
+    Subject.syncIndexes(),
+    Week.syncIndexes(),
+  ]);
+};
+
+/**
+ * Ensures all fundamental database collections (Permissions, Roles, Admin Users,
+ * Subjects, Settings) are populated per section and for the Platform Manager.
  */
 const ensureSystemInit = async () => {
   try {
-    // 1) Ensure Permissions
+    // 0) Safe idempotent backfill & index upgrade (zero data loss)
+    await migrateLegacyToMultiSection();
+
+    // 1) Ensure Global Permissions
     const permMap = {};
     for (const perm of DEFAULT_PERMISSIONS) {
       let p = await Permission.findOne({ name: perm.name });
@@ -232,92 +294,159 @@ const ensureSystemInit = async () => {
       permMap[perm.name] = p._id;
     }
 
-    // 2) Ensure Super Admin Role
-    let superAdminRole = await Role.findOne({ isSystem: true });
-    if (!superAdminRole) {
-      superAdminRole = await Role.findOne({ name: "super_admin" });
-    }
-    if (!superAdminRole) {
-      const allPermIds = Object.values(permMap);
-      superAdminRole = await Role.create({
-        name: "super_admin",
-        description: "مدير النظام بصلاحيات كاملة وغير مقيدة",
-        permissions: allPermIds,
-        isSystem: true,
+    const allPermIds = Object.values(permMap);
+
+    // 2) Ensure each school section (middle, ebtday, thanawy) has its own independent setup
+    for (const sectionKey of SCHOOL_SECTIONS) {
+      const meta = SECTION_META[sectionKey];
+      await runWithSection(sectionKey, async () => {
+        // 2a) Super Admin Role for this section
+        let superAdminRole =
+          (await Role.findOne({ section: sectionKey, isSystem: true })) ||
+          (await Role.findOne({ section: sectionKey, name: "super_admin" }));
+
+        if (!superAdminRole) {
+          superAdminRole = await Role.create({
+            section: sectionKey,
+            name: "super_admin",
+            description: `مدير ${meta.label} بصلاحيات كاملة داخل القسم`,
+            permissions: allPermIds,
+            isSystem: true,
+          });
+          console.log(`🛡️ [${sectionKey}] تم إنشاء دور مدير القسم (super_admin)`);
+        }
+
+        // 2b) Teacher Role for this section
+        let teacherRole = await Role.findOne({
+          section: sectionKey,
+          $or: [{ name: { $regex: /معلم|teacher/i } }, { isSystem: false }],
+        });
+        if (!teacherRole) {
+          const teacherPerms = [
+            permMap["schedules.view"],
+            permMap["schedules.edit_title"],
+            permMap["schedules.edit_homework"],
+            permMap["schedules.edit_activities"],
+            permMap["schedules.edit_notes"],
+            permMap["schedules.export"],
+            permMap["subjects.view"],
+          ].filter(Boolean);
+
+          teacherRole = await Role.create({
+            section: sectionKey,
+            name: "معلم (Teacher)",
+            description:
+              "معلم مادة - صلاحيات تحضير وتعديل الحقول الخاصة بحصصه ومادته وتصدير الجدول",
+            permissions: teacherPerms,
+            isSystem: false,
+          });
+        }
+
+        // 2c) Independent Section Admin user (only create if section has no system admin yet)
+        const existingSectionAdmin = await User.findOne({
+          section: sectionKey,
+          role: superAdminRole._id,
+          isPlatformAdmin: { $ne: true },
+        });
+        if (!existingSectionAdmin) {
+          await User.create({
+            section: sectionKey,
+            name: meta.defaultAdminName,
+            username: meta.defaultAdminUsername,
+            email: meta.defaultAdminEmail,
+            password: meta.defaultAdminPassword,
+            role: superAdminRole._id,
+            isActive: true,
+            isProfileComplete: true,
+            isPlatformAdmin: false,
+            phone: "0500000000",
+          });
+          console.log(
+            `👤 [${sectionKey}] تم إنشاء مدير القسم: ${meta.defaultAdminUsername} (${meta.defaultAdminEmail})`,
+          );
+        }
+
+        // 2d) Default Subjects per section
+        for (const sub of REQUIRED_SUBJECTS) {
+          const existing = await Subject.findOne({
+            section: sectionKey,
+            $or: [
+              { code: sub.code },
+              { name: sub.name },
+              { name: { $regex: new RegExp(`^${sub.name}$`, "i") } },
+            ],
+          });
+          if (!existing) {
+            await Subject.create({ ...sub, section: sectionKey });
+          }
+        }
+
+        // 2e) School Settings per section
+        const existingSettings = await SchoolSettings.findOne({
+          section: sectionKey,
+        });
+        if (!existingSettings) {
+          await SchoolSettings.create({
+            section: sectionKey,
+            schoolName: meta.defaultSchoolName,
+            schoolNameEn: meta.defaultSchoolNameEn,
+            academicYear: "1447-1448هـ / 2026-2027م",
+            term: "الفصل الدراسي الأول",
+            principalName: "مدير القسم",
+            academicAdvisorName: "المرشد الطلابي",
+            periodsCount: 6,
+            workDays: ["الأحد", "الإثنين", "الثلاثاء", "الأربعاء", "الخميس"],
+          });
+        }
       });
-      console.log("🛡️ تم إنشاء دور مدير النظام (super_admin)");
     }
 
-    // 3) Ensure Teacher Role
-    let teacherRole = await Role.findOne({
-      $or: [{ name: { $regex: /معلم|teacher/i } }, { isSystem: false }],
-    });
-    if (!teacherRole) {
-      const teacherPerms = [
-        permMap["schedules.view"],
-        permMap["schedules.edit_title"],
-        permMap["schedules.edit_homework"],
-        permMap["schedules.edit_activities"],
-        permMap["schedules.edit_notes"],
-        permMap["schedules.export"],
-        permMap["subjects.view"],
-      ].filter(Boolean);
+    // 3) Ensure Platform Manager Role & Account (section = "platform")
+    await runWithSection("platform", async () => {
+      let platformRole =
+        (await Role.findOne({ section: "platform", isSystem: true })) ||
+        (await Role.findOne({ section: "platform", name: "platform_admin" }));
 
-      teacherRole = await Role.create({
-        name: "معلم (Teacher)",
-        description:
-          "معلم مادة - صلاحيات تحضير وتعديل الحقول الخاصة بحصصه ومادته وتصدير الجدول",
-        permissions: teacherPerms,
-        isSystem: false,
-      });
-      console.log("👨‍🏫 تم إنشاء دور المعلم (معلم (Teacher))");
-    }
-
-    // 4) Ensure Default Admin User
-    const existingAdmin = await User.findOne({ email: "admin@school.com" });
-    if (!existingAdmin) {
-      await User.create({
-        name: "مدير النظام",
-        email: "admin@school.com",
-        password: "Admin@123456",
-        role: superAdminRole._id,
-        isActive: true,
-        isProfileComplete: true,
-        phone: "0500000000",
-      });
-      console.log(
-        "👤 تم إنشاء حساب المدير الافتراضي: admin@school.com / Admin@123456",
-      );
-    }
-
-    // 5) Ensure Subjects
-    for (const sub of REQUIRED_SUBJECTS) {
-      const existing = await Subject.findOne({
-        $or: [
-          { code: sub.code },
-          { name: sub.name },
-          { name: { $regex: new RegExp(`^${sub.name}$`, "i") } },
-        ],
-      });
-      if (!existing) {
-        await Subject.create(sub);
+      if (!platformRole) {
+        platformRole = await Role.create({
+          section: "platform",
+          name: "platform_admin",
+          description: "مدير المنصة — متابعة وإدارة جميع الأقسام (ابتدائي / متوسط / ثانوي)",
+          permissions: allPermIds,
+          isSystem: true,
+        });
       }
-    }
 
-    // 6) Ensure School Settings
-    const existingSettings = await SchoolSettings.findOne();
-    if (!existingSettings) {
-      await SchoolSettings.create({
-        schoolName: "مدرسة المستقبل النموذجية",
-        schoolNameEn: "Future Model School",
-        academicYear: "1447-1448هـ / 2026-2027م",
-        term: "الفصل الدراسي الأول",
-        principalName: "مدير المدرسة",
-        academicAdvisorName: "المرشد الطلابي",
-        periodsCount: 6,
-        workDays: ["الأحد", "الإثنين", "الثلاثاء", "الأربعاء", "الخميس"],
-      });
-    }
+      const platformEmail = (
+        process.env.PLATFORM_ADMIN_EMAIL || "platform@school.com"
+      )
+        .toLowerCase()
+        .trim();
+      const platformPassword =
+        process.env.PLATFORM_ADMIN_PASSWORD || "Platform@123456";
+
+      const existingPlatformAdmin = await User.findOne({
+        isPlatformAdmin: true,
+      }).setOptions({ skipSectionScope: true });
+
+      if (!existingPlatformAdmin) {
+        await User.create({
+          section: "platform",
+          name: "مدير المنصة",
+          username: "platform.admin",
+          email: platformEmail,
+          password: platformPassword,
+          role: platformRole._id,
+          isActive: true,
+          isProfileComplete: true,
+          isPlatformAdmin: true,
+          phone: "0500000000",
+        });
+        console.log(
+          `🌐 تم إنشاء حساب مدير المنصة: platform.admin (${platformEmail})`,
+        );
+      }
+    });
 
     return { success: true };
   } catch (err) {

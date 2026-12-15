@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { sectionScopePlugin } = require('../utils/sectionContext');
 
 const subjectSchema = new mongoose.Schema(
   {
@@ -14,7 +15,6 @@ const subjectSchema = new mongoose.Schema(
     code: {
       type: String,
       required: [true, 'رمز المادة مطلوب'],
-      unique: true,
       uppercase: true,
       trim: true,
     },
@@ -36,5 +36,8 @@ const subjectSchema = new mongoose.Schema(
     timestamps: true,
   }
 );
+
+subjectSchema.plugin(sectionScopePlugin);
+subjectSchema.index({ section: 1, code: 1 }, { unique: true });
 
 module.exports = mongoose.model('Subject', subjectSchema);
