@@ -519,9 +519,10 @@ exports.googleAuth = catchAsync(async (req, res) => {
 /**
  * Complete profile for new or incomplete teacher account
  * Requires: name, subjectIds (array of subject ObjectIds)
+ * Optional: templateId, weekId to claim a vacant timetable in the same step
  */
 exports.completeProfile = catchAsync(async (req, res) => {
-  const { name, phone, subjectId, subjectIds } = req.body;
+  const { name, phone, subjectId, subjectIds, templateId, weekId } = req.body;
   const user = req.user;
 
   if (!name || !name.trim()) {
@@ -536,7 +537,7 @@ exports.completeProfile = catchAsync(async (req, res) => {
     selectedIds = [subjectId];
   }
 
-  if (selectedIds.length === 0) {
+  if (selectedIds.length === 0 && !templateId) {
     return error(
       res,
       "يرجى اختيار مادة دراسية واحدة على الأقل من المواد التي تدرسها.",
@@ -544,25 +545,64 @@ exports.completeProfile = catchAsync(async (req, res) => {
     );
   }
 
-  // Validate subject existence
-  const validSubjects = await Subject.find({ _id: { $in: selectedIds } });
-  if (validSubjects.length === 0) {
-    return error(res, "المواد الدراسية المختارة غير صالحة.", 400);
-  }
-
-  const userDoc = await User.findById(user._id).setOptions({ skipSectionScope: true });
+  const userDoc = await User.findById(user._id).setOptions({
+    skipSectionScope: true,
+  });
   if (!userDoc) {
     return error(res, "المستخدم غير موجود.", 404);
+  }
+
+  const targetSection = userDoc.section || req.section || "middle";
+  const { runWithSection } = require("../utils/sectionContext");
+  const { assignTemplateToUser } = require("../utils/assignTemplateHelper");
+
+  // Validate subject existence within the user's section
+  let validSubjects = [];
+  if (selectedIds.length > 0) {
+    validSubjects = await runWithSection(targetSection, () =>
+      Subject.find({ _id: { $in: selectedIds } }),
+    );
+    if (validSubjects.length === 0 && !templateId) {
+      return error(res, "المواد الدراسية المختارة غير صالحة.", 400);
+    }
   }
 
   userDoc.name = name.trim();
   if (phone !== undefined) {
     userDoc.phone = phone ? phone.trim() : "";
   }
-  userDoc.subjects = validSubjects.map((s) => s._id);
+  if (validSubjects.length > 0) {
+    userDoc.subjects = validSubjects.map((s) => s._id);
+  }
   userDoc.isProfileComplete = true;
 
   await userDoc.save({ validateBeforeSave: false });
+
+  // If teacher chose a vacant timetable in Step 2, assign & claim it atomically
+  let assignedTemplateInfo = null;
+  if (templateId) {
+    try {
+      const assigned = await runWithSection(targetSection, () =>
+        assignTemplateToUser({
+          templateId,
+          targetUser: userDoc,
+          weekId,
+          actorId: userDoc._id,
+        }),
+      );
+      assignedTemplateInfo = {
+        templateName: assigned.template?.name || "",
+        schedulesCreated: assigned.schedulesCreated || 0,
+        weekLabel: assigned.week?.label || "",
+      };
+    } catch (tplErr) {
+      return error(
+        res,
+        tplErr.message || "تعذر ربط الجدول المختار، يرجى اختيار جدول آخر أو تخطيه",
+        tplErr.statusCode || 400,
+      );
+    }
+  }
 
   const populatedUser = await User.findById(userDoc._id)
     .setOptions({ skipSectionScope: true })
@@ -575,20 +615,32 @@ exports.completeProfile = catchAsync(async (req, res) => {
     })
     .populate("subjects", "name nameEn code color");
 
-  const subjectNames = validSubjects.map((s) => s.name).join(" و ");
+  const finalSubjectNames = (populatedUser?.subjects || [])
+    .map((s) => s.name)
+    .filter(Boolean)
+    .join(" و ");
 
   await createAuditLog({
     req,
     action: "UPDATE",
     module: "users",
-    description: `استكمال بيانات المعلم: ${populatedUser.name} - المواد: ${subjectNames}`,
+    description: `استكمال بيانات المعلم: ${populatedUser.name} - المواد: ${finalSubjectNames}${assignedTemplateInfo ? ` - الجدول: ${assignedTemplateInfo.templateName}` : ""}`,
     targetId: populatedUser._id,
     targetModel: "User",
   });
 
+  const userPayload = populatedUser.toObject
+    ? populatedUser.toObject()
+    : populatedUser;
+  if (assignedTemplateInfo) {
+    userPayload.assignedTemplateInfo = assignedTemplateInfo;
+  }
+
   return success(
     res,
-    populatedUser,
-    `مرحباً بك أ. ${populatedUser.name}! تم حفظ موادك الدراسية (${subjectNames}) بنجاح ✅`,
+    userPayload,
+    assignedTemplateInfo
+      ? `مرحباً بك أ. ${populatedUser.name}! تم تفعيل حسابك وربط جدولك (${assignedTemplateInfo.schedulesCreated} حصة) بنجاح ✅`
+      : `مرحباً بك أ. ${populatedUser.name}! تم حفظ موادك الدراسية (${finalSubjectNames}) بنجاح ✅`,
   );
 });

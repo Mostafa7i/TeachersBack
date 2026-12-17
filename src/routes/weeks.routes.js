@@ -19,12 +19,8 @@ const weekValidation = [
 ];
 
 router.get("/current", weeksController.getCurrent);
-router.get("/", requirePermission("schedules.view"), weeksController.getAll);
-router.get(
-  "/:id",
-  requirePermission("schedules.view"),
-  weeksController.getById,
-);
+router.get("/", weeksController.getAll);
+router.get("/:id", weeksController.getById);
 router.post(
   "/",
   requirePermission("schedules.create"),
