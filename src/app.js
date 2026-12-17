@@ -87,6 +87,7 @@ app.use("/api/ai", require("./routes/ai.routes"));
 app.use("/api/school-settings", require("./routes/schoolSettings.routes"));
 app.use("/api/audit-logs", require("./routes/auditLogs.routes"));
 app.use("/api/notifications", require("./routes/notifications.routes"));
+app.use("/api/reports", require("./routes/reports.routes"));
 app.use("/api/platform", require("./routes/platform.routes"));
 
 // 9) 404 Route Handler
