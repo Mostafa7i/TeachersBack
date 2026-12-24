@@ -7,7 +7,16 @@ const Schedule = require('../models/Schedule.model');
  */
 const requirePermission = (requiredPermissions) => {
   return (req, res, next) => {
-    if (!req.user || !req.user.role) {
+    if (!req.user) {
+      return error(res, 'غير مصرح بالوصول: لا توجد صلاحيات مسندة.', 403);
+    }
+
+    // Platform Admin has full unrestricted access across all sections
+    if (req.user.isPlatformAdmin) {
+      return next();
+    }
+
+    if (!req.user.role) {
       return error(res, 'غير مصرح بالوصول: لا توجد صلاحيات مسندة.', 403);
     }
 
@@ -47,10 +56,10 @@ const requirePermission = (requiredPermissions) => {
  */
 const requireSubjectOwnership = async (req, res, next) => {
   const user = req.user;
-  const userRole = user.role;
+  const userRole = user?.role;
 
-  // System roles bypass
-  if (userRole.isSystem) {
+  // Platform Admin and System roles bypass
+  if (user?.isPlatformAdmin || userRole?.isSystem) {
     return next();
   }
 

@@ -35,12 +35,17 @@ const protect = catchAsync(async (req, res, next) => {
       .setOptions({ skipSectionScope: true })
       .populate({
         path: 'role',
+        options: { skipSectionScope: true },
         populate: {
           path: 'permissions',
           select: 'name module action',
         },
       })
-      .populate('subjects', 'name code color')
+      .populate({
+        path: 'subjects',
+        select: 'name code color',
+        options: { skipSectionScope: true },
+      })
       .lean();
 
     if (!currentUser) {

@@ -76,6 +76,7 @@ exports.login = catchAsync(async (req, res) => {
       .select("+password")
       .populate({
         path: "role",
+        options: { skipSectionScope: true },
         populate: { path: "permissions", select: "name module action" },
       })
       .populate("subjects", "name nameEn code color");
@@ -85,17 +86,19 @@ exports.login = catchAsync(async (req, res) => {
       .select("+password")
       .populate({
         path: "role",
+        options: { skipSectionScope: true },
         populate: { path: "permissions", select: "name module action" },
       })
       .populate("subjects", "name nameEn code color");
 
-    // Also allow Platform Manager to log in cleanly from root /login
+    // Also allow Platform Manager to log in cleanly from root /login or any section login
     if (!user) {
       user = await User.findOne({ isPlatformAdmin: true, ...identifierQuery })
         .setOptions({ skipSectionScope: true })
         .select("+password")
         .populate({
           path: "role",
+          options: { skipSectionScope: true },
           populate: { path: "permissions", select: "name module action" },
         })
         .populate("subjects", "name nameEn code color");
@@ -192,12 +195,17 @@ exports.getMe = catchAsync(async (req, res) => {
     .setOptions({ skipSectionScope: true })
     .populate({
       path: "role",
+      options: { skipSectionScope: true },
       populate: {
         path: "permissions",
         select: "name module action description",
       },
     })
-    .populate("subjects", "name nameEn code color");
+    .populate({
+      path: "subjects",
+      select: "name nameEn code color",
+      options: { skipSectionScope: true },
+    });
 
   // Sliding session refresh: if token is older than 7 days, silently renew for another 90 days
   let refreshedToken = null;
@@ -245,12 +253,17 @@ exports.updateProfile = catchAsync(async (req, res) => {
     .setOptions({ skipSectionScope: true })
     .populate({
       path: "role",
+      options: { skipSectionScope: true },
       populate: {
         path: "permissions",
         select: "name module action description",
       },
     })
-    .populate("subjects", "name nameEn code color");
+    .populate({
+      path: "subjects",
+      select: "name nameEn code color",
+      options: { skipSectionScope: true },
+    });
 
   await createAuditLog({
     req,
