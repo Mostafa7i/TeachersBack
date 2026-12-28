@@ -37,7 +37,7 @@ const loginValidation = [
 ];
 
 router.post('/login', loginLimiter, validate(loginValidation), authController.login);
-router.post('/google', authController.googleAuth);
+router.post('/google', loginLimiter, authController.googleAuth);
 router.put('/complete-profile', protect, authController.completeProfile);
 router.put(
   '/profile',
@@ -52,6 +52,6 @@ router.put(
 );
 router.post('/logout', protect, authController.logout);
 router.get('/me', protect, authController.getMe);
-router.put('/change-password', protect, authController.changePassword);
+router.put('/change-password', loginLimiter, protect, authController.changePassword);
 
 module.exports = router;

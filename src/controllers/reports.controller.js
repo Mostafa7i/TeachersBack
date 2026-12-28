@@ -6,6 +6,23 @@ const Role = require("../models/Role.model");
 const catchAsync = require("../utils/catchAsync");
 const { success, error } = require("../utils/apiResponse");
 const { createAuditLog } = require("../middleware/auditLog.middleware");
+const { escapeRegex } = require("../utils/securityHelpers");
+
+const ALLOWED_ATTACHMENT_HOSTS = new Set(["res.cloudinary.com"]);
+const MAX_COMBINED_DB_BYTES = 12 * 1024 * 1024; // Safe under MongoDB 16MB document cap
+
+function isAllowedAttachmentUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === "https:" &&
+      ALLOWED_ATTACHMENT_HOSTS.has(parsed.hostname.toLowerCase())
+    );
+  } catch {
+    return false;
+  }
+}
 
 const STATUS_LABELS = {
   PENDING: "بانتظار المراجعة",
@@ -81,11 +98,12 @@ exports.createReport = catchAsync(async (req, res) => {
           : req.body.attachments;
       if (Array.isArray(raw)) {
         parsedAttachments = raw
-          .filter((a) => a && a.url)
+          .filter((a) => a && isAllowedAttachmentUrl(a.url))
           .map((a) => ({
-            fileName: String(a.fileName || "ملف مرفق").trim(),
+            fileName: String(a.fileName || "ملف مرفق").trim().slice(0, 180),
             fileType: a.fileType === "PDF" ? "PDF" : "IMAGE",
-            mimeType: String(a.mimeType || ""),
+            mimeType:
+              a.fileType === "PDF" ? "application/pdf" : String(a.mimeType || "image/jpeg"),
             fileSize: Number(a.fileSize) || 0,
             url: String(a.url).trim(),
           }));
@@ -97,14 +115,23 @@ exports.createReport = catchAsync(async (req, res) => {
 
   // Fallback files uploaded directly via multipart/form-data
   const uploadedFiles = Array.isArray(req.files) ? req.files : [];
+  let combinedDbBytes = 0;
   for (const f of uploadedFiles) {
+    combinedDbBytes += f.size || 0;
+    if (combinedDbBytes > MAX_COMBINED_DB_BYTES) {
+      return error(
+        res,
+        "مجموع أحجام ملفات PDF المرفقة يتجاوز الحد المسموح به للتقرير الواحد (12 ميجابايت).",
+        413,
+      );
+    }
     const isPdf =
       f.mimetype === "application/pdf" ||
       f.originalname?.toLowerCase().endsWith(".pdf");
     parsedAttachments.push({
-      fileName: f.originalname || (isPdf ? "report.pdf" : "image.png"),
+      fileName: String(f.originalname || (isPdf ? "report.pdf" : "image.png")).slice(0, 180),
       fileType: isPdf ? "PDF" : "IMAGE",
-      mimeType: f.mimetype || (isPdf ? "application/pdf" : "image/png"),
+      mimeType: isPdf ? "application/pdf" : f.mimetype || "image/png",
       fileSize: f.size || 0,
       url: "",
       fileData: f.buffer,
@@ -221,9 +248,12 @@ exports.downloadAttachment = catchAsync(async (req, res) => {
 
   const isOwner = report.teacher.toString() === req.user._id.toString();
   const isReviewer =
-    req.user.role?.isSystem ||
+    req.user.isPlatformAdmin === true ||
+    req.user.role?.isSystem === true ||
     (req.user.role?.permissions || []).some((p) =>
-      ["schedules.view", "users.view", "feedback.view"].includes(p.name || p),
+      ["users.view", "feedback.view", "reports.view", "reports.manage"].includes(
+        p.name || p,
+      ),
     );
 
   if (!isOwner && !isReviewer) {
@@ -232,16 +262,23 @@ exports.downloadAttachment = catchAsync(async (req, res) => {
 
   const attachment = report.attachments?.[idx];
   if (!attachment || !attachment.fileData) {
-    if (attachment?.url && attachment.url.startsWith("http")) {
+    if (attachment?.url && isAllowedAttachmentUrl(attachment.url)) {
       return res.redirect(attachment.url);
     }
     return error(res, "الملف المرفق غير موجود.", 404);
   }
 
-  res.setHeader(
-    "Content-Type",
-    attachment.mimeType || "application/octet-stream",
-  );
+  const safeContentType =
+    attachment.fileType === "PDF"
+      ? "application/pdf"
+      : ["image/jpeg", "image/png", "image/webp", "image/gif"].includes(
+            attachment.mimeType,
+          )
+        ? attachment.mimeType
+        : "application/octet-stream";
+
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Content-Type", safeContentType);
   res.setHeader(
     "Content-Disposition",
     `inline; filename="${encodeURIComponent(attachment.fileName || "file")}"`,
@@ -256,8 +293,12 @@ exports.getAllReports = catchAsync(async (req, res) => {
   if (category) query.category = category;
   if (teacherId) query.teacher = teacherId;
   if (search) {
-    query.title = { $regex: String(search).trim(), $options: "i" };
+    query.title = { $regex: escapeRegex(String(search).trim()), $options: "i" };
   }
+
+  const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 200);
+  const skip = (page - 1) * limit;
 
   const [reports, allStatusCounts, requests] = await Promise.all([
     TeacherReport.find(query)
@@ -265,6 +306,8 @@ exports.getAllReports = catchAsync(async (req, res) => {
       .populate("reviewedBy", "name")
       .populate("requestRef", "title dueDate")
       .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
       .lean(),
     TeacherReport.aggregate([
       { $group: { _id: "$status", count: { $sum: 1 } } },

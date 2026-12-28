@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const Feedback = require("../models/Feedback.model");
+const { escapeRegex } = require("../utils/securityHelpers");
 
 /*
  * Feedback Controller
@@ -238,9 +239,10 @@ const getAllFeedback = async (req, res) => {
 
     const search = String(req.query.search || "").trim();
     if (search) {
+      const safeSearch = escapeRegex(search);
       filter.$or = [
-        { subject: { $regex: search, $options: "i" } },
-        { message: { $regex: search, $options: "i" } },
+        { subject: { $regex: safeSearch, $options: "i" } },
+        { message: { $regex: safeSearch, $options: "i" } },
       ];
     }
 

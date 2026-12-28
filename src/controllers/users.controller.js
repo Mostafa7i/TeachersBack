@@ -4,6 +4,7 @@ const catchAsync = require("../utils/catchAsync");
 const { success, error } = require("../utils/apiResponse");
 const { createAuditLog } = require("../middleware/auditLog.middleware");
 const { assignTemplateToUser } = require("../utils/assignTemplateHelper");
+const { escapeRegex } = require("../utils/securityHelpers");
 
 exports.getAll = catchAsync(async (req, res) => {
   const isAll =
@@ -22,7 +23,7 @@ exports.getAll = catchAsync(async (req, res) => {
   }
 
   if (req.query.search) {
-    const searchRegex = new RegExp(req.query.search, "i");
+    const searchRegex = new RegExp(escapeRegex(req.query.search), "i");
     query.$or = [
       { name: searchRegex },
       { email: searchRegex },
@@ -253,7 +254,17 @@ exports.update = catchAsync(async (req, res) => {
   };
 
   if (name) user.name = name.trim();
-  if (role) user.role = role;
+  if (role) {
+    const targetRoleDoc = await Role.findById(role).select("isSystem").lean();
+    if (
+      targetRoleDoc?.isSystem &&
+      !req.user.role?.isSystem &&
+      !req.user.isPlatformAdmin
+    ) {
+      return error(res, "غير مصرح لك بإسناد دور مدير النظام.", 403);
+    }
+    user.role = role;
+  }
   if (subjects !== undefined) user.subjects = subjects;
   if (isActive !== undefined) user.isActive = isActive;
 
@@ -271,7 +282,13 @@ exports.update = catchAsync(async (req, res) => {
     targetId: user._id,
     targetModel: "User",
     oldValue,
-    newValue: updatedUser,
+    newValue: {
+      name: updatedUser.name,
+      email: updatedUser.email,
+      role: updatedUser.role?._id || updatedUser.role,
+      subjects: updatedUser.subjects,
+      isActive: updatedUser.isActive,
+    },
   });
 
   return success(res, updatedUser, "تم تحديث بيانات المستخدم بنجاح");
@@ -304,6 +321,18 @@ exports.remove = catchAsync(async (req, res) => {
   // 2. Remove any schedule entries assigned to this teacher
   const Schedule = require("../models/Schedule.model");
   await Schedule.deleteMany({ teacher: req.params.id });
+
+  // 3. Clean up orphaned reports, requests, notifications, and feedback
+  const TeacherReport = require("../models/TeacherReport.model");
+  const ReportRequest = require("../models/ReportRequest.model");
+  const Notification = require("../models/Notification.model");
+  const Feedback = require("../models/Feedback.model");
+  await Promise.all([
+    TeacherReport.deleteMany({ teacher: req.params.id }),
+    ReportRequest.deleteMany({ targetTeacher: req.params.id }),
+    Notification.deleteMany({ recipient: req.params.id }),
+    Feedback.deleteMany({ user: req.params.id }),
+  ]);
 
   await User.findByIdAndDelete(req.params.id);
 

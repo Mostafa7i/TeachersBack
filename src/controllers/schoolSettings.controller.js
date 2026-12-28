@@ -2,6 +2,7 @@ const SchoolSettings = require("../models/SchoolSettings.model");
 const catchAsync = require("../utils/catchAsync");
 const { success, error } = require("../utils/apiResponse");
 const { createAuditLog } = require("../middleware/auditLog.middleware");
+const { isSafeHttpsUrl } = require("../utils/securityHelpers");
 
 exports.getSettings = catchAsync(async (req, res) => {
   let settings = await SchoolSettings.findOne();
@@ -48,7 +49,12 @@ exports.updateSettings = catchAsync(async (req, res) => {
 
   if (schoolName) settings.schoolName = schoolName.trim();
   if (schoolNameEn !== undefined) settings.schoolNameEn = schoolNameEn.trim();
-  if (logo !== undefined) settings.logo = logo;
+  if (logo !== undefined) {
+    if (logo && !isSafeHttpsUrl(logo) && !String(logo).startsWith("/uploads/")) {
+      return error(res, "رابط الشعار غير صالح", 400);
+    }
+    settings.logo = logo;
+  }
   if (ministryHeader !== undefined)
     settings.ministryHeader = ministryHeader.trim();
   if (academicYear) settings.academicYear = academicYear.trim();
@@ -101,7 +107,7 @@ exports.updateLogo = catchAsync(async (req, res) => {
     return error(res, "يرجى إرسال رابط الشعار (logoUrl)", 400);
   }
 
-  if (!logoUrl.startsWith("http")) {
+  if (!isSafeHttpsUrl(logoUrl)) {
     return error(res, "رابط الشعار غير صالح", 400);
   }
 

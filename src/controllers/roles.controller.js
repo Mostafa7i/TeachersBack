@@ -72,6 +72,10 @@ exports.update = catchAsync(async (req, res) => {
     return error(res, "لا يمكن تغيير اسم الدور الأساسي لمدير النظام", 400);
   }
 
+  if (role.isSystem && permissions !== undefined) {
+    return error(res, "لا يمكن تعديل صلاحيات دور النظام الأساسي", 403);
+  }
+
   const oldValue = {
     name: role.name,
     description: role.description,

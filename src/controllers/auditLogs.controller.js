@@ -1,10 +1,11 @@
 const AuditLog = require("../models/AuditLog.model");
 const catchAsync = require("../utils/catchAsync");
 const { success } = require("../utils/apiResponse");
+const { escapeRegex } = require("../utils/securityHelpers");
 
 exports.getAll = catchAsync(async (req, res) => {
-  const page = parseInt(req.query.page, 10) || 1;
-  const limit = parseInt(req.query.limit, 10) || 15;
+  const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 15, 1), 100);
   const skip = (page - 1) * limit;
 
   const query = {};
@@ -22,7 +23,7 @@ exports.getAll = catchAsync(async (req, res) => {
   }
 
   if (req.query.search) {
-    const searchRegex = new RegExp(req.query.search, "i");
+    const searchRegex = new RegExp(escapeRegex(req.query.search), "i");
     query.$or = [
       { description: searchRegex },
       { userName: searchRegex },
@@ -42,7 +43,8 @@ exports.getAll = catchAsync(async (req, res) => {
       .populate("user", "name email role")
       .sort({ createdAt: -1 })
       .skip(skip)
-      .limit(limit),
+      .limit(limit)
+      .lean(),
     AuditLog.countDocuments(query),
   ]);
 

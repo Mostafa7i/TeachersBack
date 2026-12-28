@@ -877,6 +877,10 @@ exports.copyWeek = catchAsync(async (req, res) => {
       className: s.className || "",
       room: s.room || "",
       lessonTitle: s.lessonTitle || "",
+      warmUp: s.warmUp || "",
+      vocabulary: s.vocabulary || "",
+      teachingAids: s.teachingAids || "",
+      objectives: s.objectives || "",
       homework: s.homework || "",
       activities: s.activities || "",
       notes: s.notes || "",
@@ -1270,21 +1274,35 @@ exports.swapPeriod = catchAsync(async (req, res) => {
       `تم نقل الحصة بنجاح إلى يوم ${toDay} (الحصة ${toPeriod}) مع الحفاظ التام على التحضير والواجبات ✅`,
     );
   } else {
-    // SWAP: Target exists -> move source to temporary slot first to avoid E11000 unique index collision
+    // SWAP: Target exists -> move source to temporary slot first with rollback guard
+    const origSource = {
+      day: sourceSchedule.day,
+      period: sourceSchedule.period,
+      dayDate: sourceSchedule.dayDate,
+    };
     sourceSchedule.day = toDay;
     sourceSchedule.period = 99;
     sourceSchedule.dayDate = targetDate;
     sourceSchedule.updatedBy = req.user._id;
     await sourceSchedule.save({ validateBeforeSave: false });
 
-    targetSchedule.day = fromDay;
-    targetSchedule.period = Number(fromPeriod);
-    targetSchedule.dayDate = sourceDate;
-    targetSchedule.updatedBy = req.user._id;
-    await targetSchedule.save();
+    try {
+      targetSchedule.day = fromDay;
+      targetSchedule.period = Number(fromPeriod);
+      targetSchedule.dayDate = sourceDate;
+      targetSchedule.updatedBy = req.user._id;
+      await targetSchedule.save();
 
-    sourceSchedule.period = Number(toPeriod);
-    await sourceSchedule.save();
+      sourceSchedule.period = Number(toPeriod);
+      await sourceSchedule.save();
+    } catch (swapErr) {
+      // Restore original source slot so it is never stuck at period: 99
+      await Schedule.updateOne(
+        { _id: sourceSchedule._id },
+        { $set: origSource },
+      ).catch(() => {});
+      throw swapErr;
+    }
 
     await createAuditLog({
       req,
@@ -1392,6 +1410,10 @@ exports.getAvailableTimetables = catchAsync(async (req, res) => {
       className: s.className || "",
       room: s.room || "",
       lessonTitle: s.lessonTitle || "",
+      warmUp: s.warmUp || "",
+      vocabulary: s.vocabulary || "",
+      teachingAids: s.teachingAids || "",
+      objectives: s.objectives || "",
       homework: s.homework || "",
       activities: s.activities || "",
       notes: s.notes || "",

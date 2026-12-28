@@ -6,6 +6,13 @@ const { requirePermission } = require("../middleware/rbac.middleware");
 
 const router = express.Router();
 
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+]);
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
@@ -13,14 +20,15 @@ const upload = multer({
     files: 5,
   },
   fileFilter: (req, file, cb) => {
-    const allowed =
-      file.mimetype.startsWith("image/") ||
+    const isAllowedImage = ALLOWED_IMAGE_MIME_TYPES.has(file.mimetype);
+    const isPdf =
       file.mimetype === "application/pdf" ||
-      file.originalname?.toLowerCase().endsWith(".pdf");
-    if (allowed) {
+      (file.mimetype === "application/octet-stream" &&
+        file.originalname?.toLowerCase().endsWith(".pdf"));
+    if (isAllowedImage || isPdf) {
       cb(null, true);
     } else {
-      cb(new Error("يُسمح برفع الصور (JPG/PNG/WEBP) وملفات PDF فقط"));
+      cb(new Error("يُسمح برفع الصور (JPG/PNG/WEBP/GIF) وملفات PDF فقط"));
     }
   },
 });
@@ -33,25 +41,25 @@ router.post("/", upload.array("files", 5), reportsController.createReport);
 router.get("/:id/files/:fileIndex", reportsController.downloadAttachment);
 router.delete("/:id", reportsController.deleteMyReport);
 
-// Admin / Principal routes
+// Admin / Principal routes (strictly exclude teacher's schedules.view!)
 router.get(
   "/",
-  requirePermission(["schedules.view", "users.view", "feedback.view"]),
+  requirePermission(["users.view", "feedback.view", "reports.view"]),
   reportsController.getAllReports,
 );
 router.patch(
   "/:id/review",
-  requirePermission(["schedules.view", "users.view", "feedback.view"]),
+  requirePermission(["users.view", "feedback.view", "reports.manage"]),
   reportsController.reviewReport,
 );
 router.post(
   "/requests",
-  requirePermission(["schedules.view", "users.view", "feedback.view"]),
+  requirePermission(["users.view", "feedback.view", "reports.manage"]),
   reportsController.createReportRequest,
 );
 router.delete(
   "/requests/:id",
-  requirePermission(["schedules.view", "users.view", "feedback.view"]),
+  requirePermission(["users.view", "feedback.view", "reports.manage"]),
   reportsController.deleteReportRequest,
 );
 

@@ -8,8 +8,8 @@ const { success, error } = require('../utils/apiResponse');
 
 // 1. Get current user's notifications
 exports.getMyNotifications = catchAsync(async (req, res) => {
-  const page = parseInt(req.query.page, 10) || 1;
-  const limit = parseInt(req.query.limit, 10) || 20;
+  const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
   const skip = (page - 1) * limit;
 
   const [notifications, total, unreadCount] = await Promise.all([

@@ -4,6 +4,7 @@ const User = require("../models/User.model");
 const catchAsync = require("../utils/catchAsync");
 const { success, error } = require("../utils/apiResponse");
 const { createAuditLog } = require("../middleware/auditLog.middleware");
+const { escapeRegex } = require("../utils/securityHelpers");
 
 exports.getAll = catchAsync(async (req, res) => {
   const query = {};
@@ -13,7 +14,7 @@ exports.getAll = catchAsync(async (req, res) => {
   }
 
   if (req.query.search) {
-    const searchRegex = new RegExp(req.query.search, "i");
+    const searchRegex = new RegExp(escapeRegex(req.query.search), "i");
     query.$or = [
       { name: searchRegex },
       { code: searchRegex },

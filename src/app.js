@@ -18,9 +18,15 @@ app.use(
   }),
 );
 
-// 2) CORS configuration
+// 2) CORS configuration (strict allowlist + optional comma-separated ALLOWED_ORIGINS)
+const envOrigins = (process.env.ALLOWED_ORIGINS || "")
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
+
 const allowedOrigins = [
   process.env.FRONTEND_URL || "http://localhost:3000",
+  ...envOrigins,
   "http://localhost:3000",
   "http://127.0.0.1:3000",
 ];
@@ -31,7 +37,6 @@ app.use(
       if (!origin) return callback(null, true); // Same-origin / curl / health checks
       const isAllowed =
         allowedOrigins.includes(origin) ||
-        /^https:\/\/.*\.vercel\.app$/.test(origin) || // Any *.vercel.app preview
         process.env.NODE_ENV === "development";
       if (isAllowed) return callback(null, true);
       return callback(new Error("CORS not allowed for this origin"), false);

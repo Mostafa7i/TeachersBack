@@ -315,52 +315,75 @@ exports.changePassword = catchAsync(async (req, res) => {
   sendTokenResponse(user, 200, res, "تم تغيير كلمة المرور بنجاح.");
 });
 
-// Helper to decode Google ID token payload without external heavy deps
-const decodeGoogleToken = (token) => {
-  try {
-    const parts = token.split(".");
-    if (parts.length < 2) return null;
-    const base64Url = parts[1];
-    const base64 = base64Url.replace(/-/g, "+").replace(/_/g, "/");
-    const jsonPayload = Buffer.from(base64, "base64").toString("utf8");
-    return JSON.parse(jsonPayload);
-  } catch (e) {
-    return null;
+// Verify Google access token or ID token server-side against Google's official endpoints
+const verifyGoogleCredential = async ({ accessToken, credential }) => {
+  if (accessToken && typeof accessToken === "string") {
+    const resp = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (!data?.email || !data?.sub) return null;
+    return {
+      email: String(data.email).toLowerCase().trim(),
+      name: data.name || data.given_name || "معلم",
+      googleId: String(data.sub),
+      avatar: data.picture || "",
+    };
   }
+
+  if (credential && typeof credential === "string") {
+    const resp = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`,
+    );
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const expectedAud = process.env.GOOGLE_CLIENT_ID || "";
+    if (expectedAud && data.aud && data.aud !== expectedAud) {
+      return null;
+    }
+    if (!data?.email || !data?.sub) return null;
+    return {
+      email: String(data.email).toLowerCase().trim(),
+      name: data.name || data.given_name || "معلم",
+      googleId: String(data.sub),
+      avatar: data.picture || "",
+    };
+  }
+
+  return null;
 };
 
 /**
- * Handle Google OAuth login and registration
+ * Handle Google OAuth login and registration (strict server-side verification)
  */
 exports.googleAuth = catchAsync(async (req, res) => {
-  const {
-    credential,
-    email: bodyEmail,
-    name: bodyName,
-    googleId: bodyGoogleId,
-    avatar: bodyAvatar,
-  } = req.body;
+  const { credential, accessToken } = req.body;
 
-  let email = bodyEmail;
-  let name = bodyName;
-  let googleId = bodyGoogleId;
-  let avatar = bodyAvatar || "";
-
-  if (credential) {
-    const decoded = decodeGoogleToken(credential);
-    if (decoded && decoded.email) {
-      email = decoded.email;
-      name = decoded.name || decoded.given_name || name || "معلم";
-      googleId = decoded.sub || googleId;
-      avatar = decoded.picture || avatar;
-    }
+  if (!credential && !accessToken) {
+    return error(
+      res,
+      "رمز التحقق من Google مفقود. يرجى تسجيل الدخول مجدداً عبر زر Google.",
+      400,
+    );
   }
 
-  if (!email) {
-    return error(res, "تعذر الحصول على البريد الإلكتروني من حساب Google.", 400);
+  let verifiedProfile = null;
+  try {
+    verifiedProfile = await verifyGoogleCredential({ accessToken, credential });
+  } catch {
+    return error(res, "تعذر الاتصال بخدمة التحقق من Google حالياً.", 502);
   }
 
-  email = email.toLowerCase().trim();
+  if (!verifiedProfile?.email) {
+    return error(
+      res,
+      "رمز التحقق من Google غير صالح أو منتهي الصلاحية. يرجى المحاولة مجدداً.",
+      401,
+    );
+  }
+
+  const { email, name, googleId, avatar } = verifiedProfile;
   const activeSection = req.section || "middle";
 
   // Find existing user in the active section (or platform admin on /platform)
@@ -373,12 +396,17 @@ exports.googleAuth = catchAsync(async (req, res) => {
     .setOptions({ skipSectionScope: true })
     .populate({
       path: "role",
+      options: { skipSectionScope: true },
       populate: {
         path: "permissions",
         select: "name module action description",
       },
     })
-    .populate("subjects", "name nameEn code color");
+    .populate({
+      path: "subjects",
+      select: "name nameEn code color",
+      options: { skipSectionScope: true },
+    });
 
   let isNewUser = false;
 
@@ -461,12 +489,17 @@ exports.googleAuth = catchAsync(async (req, res) => {
       .setOptions({ skipSectionScope: true })
       .populate({
         path: "role",
+        options: { skipSectionScope: true },
         populate: {
           path: "permissions",
           select: "name module action description",
         },
       })
-      .populate("subjects", "name nameEn code color");
+      .populate({
+        path: "subjects",
+        select: "name nameEn code color",
+        options: { skipSectionScope: true },
+      });
 
     await createAuditLog({
       req: { ...req, user },
@@ -580,18 +613,7 @@ exports.completeProfile = catchAsync(async (req, res) => {
     }
   }
 
-  userDoc.name = name.trim();
-  if (phone !== undefined) {
-    userDoc.phone = phone ? phone.trim() : "";
-  }
-  if (validSubjects.length > 0) {
-    userDoc.subjects = validSubjects.map((s) => s._id);
-  }
-  userDoc.isProfileComplete = true;
-
-  await userDoc.save({ validateBeforeSave: false });
-
-  // If teacher chose a vacant timetable in Step 2, assign & claim it atomically
+  // Claim template FIRST so failure never leaves user marked complete without a schedule
   let assignedTemplateInfo = null;
   if (templateId) {
     try {
@@ -617,16 +639,35 @@ exports.completeProfile = catchAsync(async (req, res) => {
     }
   }
 
+  userDoc.name = name.trim();
+  if (phone !== undefined) {
+    userDoc.phone = phone ? phone.trim() : "";
+  }
+  if (validSubjects.length > 0) {
+    const existingIds = (userDoc.subjects || []).map((id) => id.toString());
+    userDoc.subjects = [
+      ...new Set([...existingIds, ...validSubjects.map((s) => s._id.toString())]),
+    ];
+  }
+  userDoc.isProfileComplete = true;
+
+  await userDoc.save({ validateBeforeSave: false });
+
   const populatedUser = await User.findById(userDoc._id)
     .setOptions({ skipSectionScope: true })
     .populate({
       path: "role",
+      options: { skipSectionScope: true },
       populate: {
         path: "permissions",
         select: "name module action description",
       },
     })
-    .populate("subjects", "name nameEn code color");
+    .populate({
+      path: "subjects",
+      select: "name nameEn code color",
+      options: { skipSectionScope: true },
+    });
 
   const finalSubjectNames = (populatedUser?.subjects || [])
     .map((s) => s.name)
